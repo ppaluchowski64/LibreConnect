@@ -4,22 +4,46 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Process
 import android.util.Log
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 object MicrophoneReceiver {
     private const val TAG = "LibreConnectNative"
     private const val SAMPLE_RATE = 48000
-    private const val CHANNELS = AudioFormat.CHANNEL_IN_STEREO
+    private const val CHANNELS = AudioFormat.CHANNEL_IN_MONO
     private const val ENCODING = AudioFormat.ENCODING_PCM_16BIT
-    
-    // 20ms Frame = 48000 * 0.02 * 2 (stereo) * 2 (16bit) = 3840 bytes
-    private const val FRAME_SIZE_BYTES = 3840 
+
+    // 20ms Mono Frame = 48000 * 0.02 * 1 (mono) * 2 (16-bit) = 1920 bytes
+    private const val FRAME_SIZE_BYTES = 1920
 
     private var audioRecord: AudioRecord? = null
     private val isRunning = AtomicBoolean(false)
     private var captureThread: Thread? = null
     private val lock = Any()
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(bufferSize: Int): AudioRecord? {
+        // Prefer VOICE_COMMUNICATION for hardware AEC/NS; fall back to MIC if unsupported
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            try {
+                val rec = AudioRecord(source, SAMPLE_RATE, CHANNELS, ENCODING, bufferSize)
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.d(TAG, "MicrophoneReceiver: AudioRecord initialized (source=$source)")
+                    return rec
+                }
+                rec.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "MicrophoneReceiver: AudioSource $source failed", e)
+            }
+        }
+        return null
+    }
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -36,8 +60,9 @@ object MicrophoneReceiver {
         MainService.setMicrophoneRequested(true)
 
         captureThread = Thread {
-            Log.d(TAG, "MicrophoneReceiver: Capture thread started")
-            
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            Log.d(TAG, "MicrophoneReceiver: Capture thread started (48kHz mono, 20ms frames)")
+
             val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNELS, ENCODING)
             val bufferSize = maxOf(minBufferSize, FRAME_SIZE_BYTES * 4)
             Log.d(TAG, "MicrophoneReceiver: minBufferSize=$minBufferSize, bufferSize=$bufferSize")
@@ -47,34 +72,21 @@ object MicrophoneReceiver {
                     MainService.setMicrophoneRequested(false)
                     return@Thread
                 }
-                try {
-                    audioRecord = AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
-                        SAMPLE_RATE, CHANNELS, ENCODING, bufferSize
-                    )
-                    Log.d(TAG, "MicrophoneReceiver: AudioRecord created")
-                } catch (e: Exception) {
-                    Log.e(TAG, "MicrophoneReceiver: Failed to create AudioRecord", e)
+                val rec = createAudioRecord(bufferSize)
+                if (rec == null) {
+                    Log.e(TAG, "MicrophoneReceiver: Failed to initialize AudioRecord")
                     isRunning.set(false)
                     MainService.setMicrophoneRequested(false)
                     return@Thread
                 }
-
-                if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-                    Log.e(TAG, "MicrophoneReceiver: AudioRecord not initialized")
-                    audioRecord?.release()
-                    audioRecord = null
-                    isRunning.set(false)
-                    MainService.setMicrophoneRequested(false)
-                    return@Thread
-                }
+                audioRecord = rec
 
                 try {
-                    audioRecord?.startRecording()
+                    rec.startRecording()
                     Log.d(TAG, "MicrophoneReceiver: startRecording() successful")
                 } catch (e: Exception) {
                     Log.e(TAG, "MicrophoneReceiver: startRecording() failed", e)
-                    audioRecord?.release()
+                    rec.release()
                     audioRecord = null
                     isRunning.set(false)
                     MainService.setMicrophoneRequested(false)
@@ -82,15 +94,31 @@ object MicrophoneReceiver {
                 }
             }
 
-            val buffer = ByteArray(FRAME_SIZE_BYTES)
+            // Single reusable direct ByteBuffer: zero GC allocations and zero JNI array copies per frame
+            val directBuffer = ByteBuffer.allocateDirect(FRAME_SIZE_BYTES)
             try {
                 while (isRunning.get()) {
-                    val record = audioRecord
-                    val read = record?.read(buffer, 0, FRAME_SIZE_BYTES) ?: -1
-                    if (read == FRAME_SIZE_BYTES) {
-                        MainService.onAudioCaptured(buffer.clone())
-                    } else if (read < 0) {
-                        Log.e(TAG, "MicrophoneReceiver: Error reading from AudioRecord: $read")
+                    val record = audioRecord ?: break
+                    directBuffer.clear()
+                    var totalRead = 0
+                    while (totalRead < FRAME_SIZE_BYTES && isRunning.get()) {
+                        val remaining = FRAME_SIZE_BYTES - totalRead
+                        val read = record.read(directBuffer, remaining, AudioRecord.READ_BLOCKING)
+                        if (read > 0) {
+                            totalRead += read
+                            directBuffer.position(totalRead)
+                        } else if (read < 0) {
+                            Log.e(TAG, "MicrophoneReceiver: Error reading from AudioRecord: $read")
+                            totalRead = -1
+                            break
+                        } else {
+                            break
+                        }
+                    }
+
+                    if (totalRead == FRAME_SIZE_BYTES) {
+                        MainService.onAudioCaptured(directBuffer, FRAME_SIZE_BYTES)
+                    } else if (totalRead < 0) {
                         break
                     }
                 }
@@ -108,9 +136,9 @@ object MicrophoneReceiver {
                 MainService.setMicrophoneRequested(false)
                 Log.d(TAG, "MicrophoneReceiver: Capture thread exiting")
             }
-        }.apply { 
+        }.apply {
             name = "MicrophoneCaptureThread"
-            start() 
+            start()
         }
 
         return true
@@ -119,7 +147,7 @@ object MicrophoneReceiver {
     fun stop() {
         Log.d(TAG, "MicrophoneReceiver: stop() called")
         isRunning.set(false)
-        
+
         synchronized(lock) {
             try {
                 audioRecord?.stop()

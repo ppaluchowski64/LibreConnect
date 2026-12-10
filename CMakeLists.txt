@@ -92,11 +92,25 @@ find_package(fmt              REQUIRED)
 find_package(concurrentqueue  REQUIRED)
 find_package(nlohmann_json    REQUIRED)
 find_package(libsrtp          REQUIRED)
+find_package(Opus             REQUIRED)
 find_package(xxHash           REQUIRED)
 find_package(Boost            REQUIRED)
 
+if (APPLE AND NOT IOS)
+    if (CMAKE_OSX_SYSROOT AND NOT EXISTS "${CMAKE_OSX_SYSROOT}/System/Library/Frameworks/AGL.framework" AND NOT TARGET WrapOpenGL::WrapOpenGL)
+        find_package(OpenGL)
+        if (OpenGL_FOUND)
+            add_library(WrapOpenGL::WrapOpenGL INTERFACE IMPORTED GLOBAL)
+            target_link_libraries(WrapOpenGL::WrapOpenGL INTERFACE "-framework OpenGL")
+            set(WrapOpenGL_FOUND ON CACHE BOOL "" FORCE)
+        endif ()
+    endif ()
+endif ()
+
 if (UNIX AND NOT APPLE AND NOT ANDROID)
     find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml QuickControls2 Multimedia Widgets DBus)
+elseif (ANDROID)
+    find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml QuickControls2)
 else ()
     find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml QuickControls2 Multimedia Widgets)
 endif ()
@@ -231,6 +245,7 @@ if (ANDROID OR IOS)
             common-module
             virtual-microphone
             srtp-stream
+            Opus::opus
     )
 
     BuildApplicationModule(file-share-module modules/file-share/common modules/file-share/mobile
@@ -286,6 +301,7 @@ elseif (WIN32 OR (APPLE AND NOT IOS) OR (UNIX AND NOT APPLE))
             common-module
             virtual-microphone
             srtp-stream
+            Opus::opus
     )
 
     BuildApplicationModule(notification-sync-module modules/notification-sync/common modules/notification-sync/desktop

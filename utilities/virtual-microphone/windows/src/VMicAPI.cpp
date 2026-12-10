@@ -165,10 +165,12 @@ VMicResult VMic_OpenDevice(VMicHandle* handle, const char* deviceId, const VMicF
 
     wfx.SubFormat = (format->bitDepth == 32) ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
 
+    // 100ms shared-mode WASAPI buffer (1,000,000 * 100ns) with automatic PCM/sample-rate conversion
+    // so VB-Cable/virtual devices configured at 44.1kHz or float32 work reliably without latency bloat
     hr = pAudioClient->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
-        0,
-        10000000,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        1000000,
         0,
         &wfx.Format,
         nullptr

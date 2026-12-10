@@ -80,6 +80,31 @@ static void onProcess(void *userdata) {
             std::memcpy(dst + bytesToEnd, &context->ringBuffer[0], reqBytes - bytesToEnd);
         }
         context->readHead.store(readHead + reqBytes, std::memory_order_release);
+    } else if (availableBytes >= bytesPerFrame) {
+        const size_t availWholeBytes = (availableBytes / bytesPerFrame) * bytesPerFrame;
+        const size_t readIndex = readHead % context->bufferCapacityBytes;
+        const size_t bytesToEnd = context->bufferCapacityBytes - readIndex;
+
+        if (availWholeBytes <= bytesToEnd) {
+            std::memcpy(dst, &context->ringBuffer[readIndex], availWholeBytes);
+        } else {
+            std::memcpy(dst, &context->ringBuffer[readIndex], bytesToEnd);
+            std::memcpy(dst + bytesToEnd, &context->ringBuffer[0], availWholeBytes - bytesToEnd);
+        }
+        context->readHead.store(readHead + availWholeBytes, std::memory_order_release);
+
+        if (context->format.bitDepth == 16) {
+            const size_t availFrames = availWholeBytes / bytesPerFrame;
+            auto* samples = reinterpret_cast<int16_t*>(dst);
+            const uint32_t ch = context->format.channels;
+            for (size_t f = 0; f < availFrames; ++f) {
+                const float gain = 1.0f - (static_cast<float>(f) / static_cast<float>(availFrames));
+                for (uint32_t c = 0; c < ch; ++c) {
+                    samples[f * ch + c] = static_cast<int16_t>(static_cast<float>(samples[f * ch + c]) * gain);
+                }
+            }
+        }
+        std::memset(dst + availWholeBytes, 0, reqBytes - availWholeBytes);
     } else {
         std::memset(dst, 0, reqBytes);
     }
@@ -284,7 +309,10 @@ VMIC_API VMicResult VMic_StartStream(VMicHandle handle) {
     if (!handle) return VMIC_ERROR_INVALID_HANDLE;
     VMicContext* context = static_cast<VMicContext*>(handle);
 
-    pw_init(nullptr, nullptr);
+    static std::once_flag pwInitOnce;
+    std::call_once(pwInitOnce, []() {
+        pw_init(nullptr, nullptr);
+    });
 
     context->pwLoop = pw_thread_loop_new("vmic_thread", nullptr);
     if (!context->pwLoop) return VMIC_ERROR_INIT_FAILED;
@@ -366,8 +394,6 @@ VMIC_API VMicResult VMic_StopStream(VMicHandle handle) {
         context->pwCore = nullptr;
         context->pwContext = nullptr;
         context->pwLoop = nullptr;
-
-        pw_deinit();
     }
     return VMIC_SUCCESS;
 }

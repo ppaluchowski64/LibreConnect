@@ -1303,18 +1303,23 @@ extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_ClipboardSyncDisp
 extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_MainService_nativeOnAudioCaptured(
     JNIEnv* env,
     jobject,
-    jbyteArray samples)
+    jobject samplesBuffer,
+    jint size)
 {
-    jsize len = env->GetArrayLength(samples);
-    std::vector<uint8_t> pcm(len);
-    env->GetByteArrayRegion(samples, 0, len, reinterpret_cast<jbyte*>(pcm.data()));
+    if (!samplesBuffer || size <= 0) {
+        return;
+    }
 
-    PostToBackendQt([pcm = std::move(pcm)] {
-        auto& module = ModulesManager::GetModuleReference<NetworkMicrophoneModule>();
-        if (module->GetModuleState() == ModuleState::Enabled) {
-            module->ProcessAndSendAudio(pcm);
-        }
-    });
+    const auto* pcmPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(samplesBuffer));
+    const jlong capacity = env->GetDirectBufferCapacity(samplesBuffer);
+    if (!pcmPtr || capacity < static_cast<jlong>(size)) {
+        return;
+    }
+
+    auto& module = ModulesManager::GetModuleReference<NetworkMicrophoneModule>();
+    if (module && module->GetModuleState() == ModuleState::Enabled) {
+        module->ProcessAndSendAudio(pcmPtr, static_cast<size_t>(size));
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_ClipboardSyncDispatcher_nativeSendClipboardWithText(

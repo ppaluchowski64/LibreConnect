@@ -89,6 +89,32 @@ static OSStatus RenderCallback(void* inRefCon,
             std::memcpy(outData + toEnd, &context->ringBuffer[0], bytesRequested - toEnd);
         }
         context->readHead.store(currentRead + bytesRequested, std::memory_order_release);
+    } else if (available >= bytesPerFrame) {
+        // Partial underrun: drain remaining whole frames and apply a linear fade-out to avoid audible clicks
+        const size_t availWholeBytes = (available / bytesPerFrame) * bytesPerFrame;
+        const size_t readPos = currentRead % context->bufferCapacityBytes;
+        const size_t toEnd = context->bufferCapacityBytes - readPos;
+
+        if (availWholeBytes <= toEnd) {
+            std::memcpy(outData, &context->ringBuffer[readPos], availWholeBytes);
+        } else {
+            std::memcpy(outData, &context->ringBuffer[readPos], toEnd);
+            std::memcpy(outData + toEnd, &context->ringBuffer[0], availWholeBytes - toEnd);
+        }
+        context->readHead.store(currentRead + availWholeBytes, std::memory_order_release);
+
+        if (context->format.bitDepth == 16) {
+            const size_t availFrames = availWholeBytes / bytesPerFrame;
+            auto* samples = reinterpret_cast<int16_t*>(outData);
+            const uint32_t ch = context->format.channels;
+            for (size_t f = 0; f < availFrames; ++f) {
+                const float gain = 1.0f - (static_cast<float>(f) / static_cast<float>(availFrames));
+                for (uint32_t c = 0; c < ch; ++c) {
+                    samples[f * ch + c] = static_cast<int16_t>(static_cast<float>(samples[f * ch + c]) * gain);
+                }
+            }
+        }
+        std::memset(outData + availWholeBytes, 0, ioData->mBuffers[0].mDataByteSize - availWholeBytes);
     } else {
         std::memset(outData, 0, ioData->mBuffers[0].mDataByteSize);
     }
@@ -195,9 +221,10 @@ VMIC_API VMicResult VMic_OpenDevice(VMicHandle* handle, const char* deviceId, co
     context->deviceID = targetID;
     context->format = *format;
 
-    uint32_t bufferFrames = 4096;
-    uint32_t bytesPerFrame = format->channels * (format->bitDepth / 8);
-    context->bufferCapacityBytes = bufferFrames * bytesPerFrame * 10;
+    // 120ms low-latency ring buffer (5760 frames at 48kHz) instead of 853ms (40960 frames)
+    const uint32_t bufferFrames = std::max<uint32_t>(1920, (format->sampleRate * 120) / 1000);
+    const uint32_t bytesPerFrame = format->channels * (format->bitDepth / 8);
+    context->bufferCapacityBytes = static_cast<size_t>(bufferFrames) * bytesPerFrame;
     context->ringBuffer.resize(context->bufferCapacityBytes, 0);
 
     AudioComponentDescription desc;

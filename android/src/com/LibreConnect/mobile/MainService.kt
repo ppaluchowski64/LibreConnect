@@ -30,7 +30,7 @@ class MainService : Service() {
     external fun nativeStartBackend()
     external fun nativeStopBackend()
     external fun nativeShareLogs()
-    external fun nativeOnAudioCaptured(samples: ByteArray)
+    external fun nativeOnAudioCaptured(samples: ByteBuffer, size: Int)
     external fun nativeOnCameraEncodedSample(
         encodedSample: ByteBuffer,
         offset: Int,
@@ -838,8 +838,8 @@ class MainService : Service() {
         }
 
         @JvmStatic
-        fun onAudioCaptured(samples: ByteArray) {
-            activeService?.nativeOnAudioCaptured(samples)
+        fun onAudioCaptured(samples: ByteBuffer, size: Int) {
+            activeService?.nativeOnAudioCaptured(samples, size)
         }
 
         @JvmStatic

@@ -3,6 +3,9 @@
 #include <ConnectionManager.h>
 #include <PermissionManager.h>
 
+#include <opus/opus.h>
+#include <cstring>
+
 #ifdef Q_OS_ANDROID
 #include <QJniObject>
 #include <QJniEnvironment>
@@ -67,31 +70,129 @@ namespace {
     }
 }
 
-void NetworkMicrophoneModule::ProcessAndSendAudio(const std::vector<uint8_t>& pcm) const {
-    if (m_audioStream && GetModuleState() == ModuleState::Enabled) {
-        // TODO: Implement Opus encoding
-        m_audioStream->SendRaw(pcm.data(), pcm.size());
+NetworkMicrophoneModule::~NetworkMicrophoneModule() {
+    std::lock_guard<std::mutex> lock(m_streamMutex);
+    DestroyOpusEncoderLocked();
+}
+
+void NetworkMicrophoneModule::InitOpusEncoderLocked() {
+    if (m_opusEncoder) {
+        return;
+    }
+
+    int err = OPUS_OK;
+    m_opusEncoder = opus_encoder_create(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, OPUS_APPLICATION_VOIP, &err);
+    if (err != OPUS_OK || !m_opusEncoder) {
+        Debug::LogError("NetworkMicrophoneModule: Failed to create Opus encoder: {}", opus_strerror(err));
+        m_opusEncoder = nullptr;
+        return;
+    }
+
+    opus_encoder_ctl(m_opusEncoder, OPUS_SET_BITRATE(OPUS_BITRATE_BPS));
+    opus_encoder_ctl(m_opusEncoder, OPUS_SET_COMPLEXITY(OPUS_COMPLEXITY));
+    opus_encoder_ctl(m_opusEncoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    opus_encoder_ctl(m_opusEncoder, OPUS_SET_INBAND_FEC(1));
+    opus_encoder_ctl(m_opusEncoder, OPUS_SET_PACKET_LOSS_PERC(5));
+    opus_encoder_ctl(m_opusEncoder, OPUS_SET_DTX(1));
+}
+
+void NetworkMicrophoneModule::DestroyOpusEncoderLocked() {
+    if (m_opusEncoder) {
+        opus_encoder_destroy(m_opusEncoder);
+        m_opusEncoder = nullptr;
+    }
+}
+
+void NetworkMicrophoneModule::ProcessAndSendAudio(const std::vector<uint8_t>& pcm) {
+    ProcessAndSendAudio(pcm.data(), pcm.size());
+}
+
+void NetworkMicrophoneModule::ProcessAndSendAudio(const uint8_t* pcmData, const size_t pcmBytes) {
+    if (!pcmData || pcmBytes == 0 || GetModuleState() != ModuleState::Enabled) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_streamMutex);
+    if (!m_audioStream) {
+        return;
+    }
+
+    if (!m_opusEncoder) {
+        InitOpusEncoderLocked();
+    }
+
+    if (!m_opusEncoder) {
+        // Fallback if Opus failed to initialize
+        m_audioStream->SendRaw(pcmData, pcmBytes);
+        return;
+    }
+
+    const int16_t* monoInput = nullptr;
+    if (pcmBytes == MONO_FRAME_BYTES) {
+        if ((reinterpret_cast<uintptr_t>(pcmData) % alignof(int16_t)) == 0) {
+            monoInput = reinterpret_cast<const int16_t*>(pcmData);
+        } else {
+            std::memcpy(m_monoScratch.data(), pcmData, MONO_FRAME_BYTES);
+            monoInput = m_monoScratch.data();
+        }
+    } else if (pcmBytes == STEREO_FRAME_BYTES) {
+        // Downmix stereo 16-bit PCM to mono
+        const auto* stereo = reinterpret_cast<const int16_t*>(pcmData);
+        for (int i = 0; i < FRAME_SAMPLES; ++i) {
+            const int32_t mixed = (static_cast<int32_t>(stereo[2 * i]) + static_cast<int32_t>(stereo[2 * i + 1])) / 2;
+            m_monoScratch[static_cast<size_t>(i)] = static_cast<int16_t>(mixed);
+        }
+        monoInput = m_monoScratch.data();
+    } else {
+        // Unexpected frame size: send raw fallback
+        m_audioStream->SendRaw(pcmData, pcmBytes);
+        return;
+    }
+
+    const opus_int32 encodedBytes = opus_encode(
+        m_opusEncoder,
+        monoInput,
+        FRAME_SAMPLES,
+        m_opusPacketBuffer.data(),
+        static_cast<opus_int32>(m_opusPacketBuffer.size())
+    );
+
+    if (encodedBytes > 0) {
+        // Opus DTX returns 1-byte TOC packet during silence; still lightweight and keeps RTP clock aligned
+        m_audioStream->SendRaw(m_opusPacketBuffer.data(), static_cast<size_t>(encodedBytes));
+    } else if (encodedBytes < 0) {
+        Debug::LogError("NetworkMicrophoneModule: opus_encode failed: {}", opus_strerror(encodedBytes));
     }
 }
 
 asio::awaitable<void> NetworkMicrophoneModule::InitializeStream(uint16_t port) {
-    m_audioStream = std::make_shared<SRTP::Stream>(
+    auto stream = std::make_shared<SRTP::Stream>(
         m_context,
         m_localKey,
         m_remoteKey,
-        48000
+        AUDIO_SAMPLE_RATE
     );
 
     const IPAddress peerAddress = ConnectionManager::GetPeerAddress();
-    m_audioStream->Bind({peerAddress, port});
-    
-    Debug::Log("NetworkMicrophoneModule: SRTP stream initialized to {}:{}", peerAddress.to_string(), port);
+    stream->Bind({peerAddress, port});
+
+    {
+        std::lock_guard<std::mutex> lock(m_streamMutex);
+        if (m_audioStream) {
+            m_audioStream->Close();
+        }
+        m_audioStream = std::move(stream);
+        InitOpusEncoderLocked();
+    }
+
+    Debug::Log("NetworkMicrophoneModule: Opus SRTP stream initialized to {}:{} ({} bps, FEC+DTX)",
+               peerAddress.to_string(), port, OPUS_BITRATE_BPS);
     co_return;
 }
 
 void NetworkMicrophoneModule::EnableResponseCallbacks() {
     std::shared_ptr<NetworkMicrophoneModule> instance = std::dynamic_pointer_cast<NetworkMicrophoneModule>(shared_from_this());
-    
+
     ConnectionManager::AddResponseHandler(PC_PackageType::NETWORK_MICROPHONE_MODULE_ENABLE, [instance](PC_Package&& package) mutable {
         Debug::Log("NetworkMicrophoneModule: Received enable request");
         if (instance->GetModuleState() == ModuleState::Enabled) {
@@ -161,10 +262,16 @@ asio::awaitable<void> NetworkMicrophoneModule::OnEnable() {
 asio::awaitable<void> NetworkMicrophoneModule::OnDisable() {
     Debug::Log("NetworkMicrophoneModule: OnDisable() called");
     SetMicrophoneCaptureEnabled(false);
-    if (m_audioStream) {
-        m_audioStream->Close();
-        m_audioStream.reset();
+
+    {
+        std::lock_guard<std::mutex> lock(m_streamMutex);
+        if (m_audioStream) {
+            m_audioStream->Close();
+            m_audioStream.reset();
+        }
+        DestroyOpusEncoderLocked();
     }
+
     ConnectionManager::Send(PC_PackageType::NETWORK_MICROPHONE_MODULE_STATE_CHANGED, false);
     co_return;
 }
