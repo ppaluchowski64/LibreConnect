@@ -1643,6 +1643,16 @@ extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_MainService_nativ
     });
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_MainService_nativeOnBatteryLevelChanged(
+    JNIEnv*,
+    jobject,
+    jint levelPercent)
+{
+    if (levelPercent >= 0) {
+        SystemInfo::OnAndroidBatteryLevelChanged(static_cast<float>(levelPercent));
+    }
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_MainService_nativeSetMirroringEnabled(
     JNIEnv*,
     jobject,

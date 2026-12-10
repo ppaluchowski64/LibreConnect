@@ -42,23 +42,22 @@ asio::awaitable<void> NotificationSyncModule::SendNewNotification(const std::str
         co_return;
     }
 
-    ConnectionManager::Send(PC_PackageType::NOTIFICATION_SYNC_MODULE_NEW_NOTIFICATION);
+    // Look up notification BEFORE signaling peer so a missing key can never desync the stream!
     NotificationData notification;
     bool found{false};
-
     {
         std::lock_guard lock(g_notificationDatasMutex);
-        for (int i = g_notificationDatas.size() - 1; i >= 0; i--) {
+        for (int i = static_cast<int>(g_notificationDatas.size()) - 1; i >= 0; i--) {
             if (g_notificationDatas[i].key == key) {
                 notification = g_notificationDatas[i];
                 found = true;
                 break;
             }
         }
+    }
 
-        if (!found) {
-            co_return;
-        }
+    if (!found) {
+        co_return;
     }
 
     NotificationPacket packet;
@@ -72,6 +71,7 @@ asio::awaitable<void> NotificationSyncModule::SendNewNotification(const std::str
     packet.mainImage = std::move(notification.mainImage);
     packet.iconImage = std::move(notification.largeIcon);
 
+    ConnectionManager::Send(PC_PackageType::NOTIFICATION_SYNC_MODULE_NEW_NOTIFICATION);
     co_await channel->Send(packet);
 }
 

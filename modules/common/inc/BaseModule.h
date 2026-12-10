@@ -46,7 +46,8 @@ enum class ModuleType : uint8_t {
     ClipboardSync,
     RemoteInput,
     SmsBridge,
-    NetworkMicrophone
+    NetworkMicrophone,
+    SystemInfoShare
 };
 
 enum class PermissionType : uint16_t {

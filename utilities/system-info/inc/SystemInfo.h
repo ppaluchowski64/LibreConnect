@@ -3,6 +3,7 @@
 
 #include <QString>
 #include <QtGlobal>
+#include <functional>
 
 #ifdef Q_OS_ANDROID
 #include <jni.h>
@@ -13,9 +14,11 @@ public:
     static float GetBatteryLevel();
     static bool IsVirtualCameraSupported();
     static QString VirtualCameraUnavailableReason();
+    static void SetBatteryLevelChangedCallback(std::function<void(float)> callback);
 #ifdef Q_OS_ANDROID
     static void SetAndroidContext(JNIEnv* env, jobject context);
     static void ClearAndroidContext(JNIEnv* env);
+    static void OnAndroidBatteryLevelChanged(float level);
 #endif
 };
 

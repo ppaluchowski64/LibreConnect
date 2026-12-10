@@ -1,5 +1,6 @@
 #include <QCoreApplication>
 #include <QtGlobal>
+#include <atomic>
 #include <mutex>
 
 #ifdef Q_OS_WIN
@@ -55,6 +56,14 @@ bool IsWindows11OrGreater()
 }
 }
 #endif
+
+namespace {
+std::mutex g_batteryCallbackMutex;
+std::function<void(float)> g_batteryChangedCallback;
+#ifdef Q_OS_ANDROID
+std::atomic<float> g_cachedAndroidBatteryLevel{-1.0f};
+#endif
+}
 
 #ifdef Q_OS_ANDROID
 namespace
@@ -156,8 +165,14 @@ float SystemInfo::GetBatteryLevel() {
         }
     }
 #elif defined(Q_OS_ANDROID)
+    const float pushedLevel = g_cachedAndroidBatteryLevel.load(std::memory_order_acquire);
+    if (pushedLevel >= 0.0f) {
+        return pushedLevel;
+    }
+
     const float cachedContextResult = TryGetBatteryLevelFromCachedContext();
     if (cachedContextResult >= 0) {
+        g_cachedAndroidBatteryLevel.store(cachedContextResult, std::memory_order_release);
         return cachedContextResult;
     }
 
@@ -176,7 +191,11 @@ float SystemInfo::GetBatteryLevel() {
 
     if (batteryManager.isValid()) {
         const jint level = batteryManager.callMethod<jint>("getIntProperty", "(I)I", 4);
-        return static_cast<int>(level);
+        const float fLevel = static_cast<float>(level);
+        if (fLevel >= 0.0f) {
+            g_cachedAndroidBatteryLevel.store(fLevel, std::memory_order_release);
+        }
+        return fLevel;
     }
 #elif defined(Q_OS_LINUX)
     QDir dir("/sys/class/power_supply");
@@ -195,24 +214,28 @@ float SystemInfo::GetBatteryLevel() {
 #elif defined(Q_OS_MAC)
     int capacity = -1;
     CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+    if (!blob) {
+        return -1;
+    }
     CFArrayRef sources = IOPSCopyPowerSourcesList(blob);
+    if (sources) {
+        if (CFArrayGetCount(sources) > 0) {
+            CFDictionaryRef pSource = IOPSGetPowerSourceDescription(blob, CFArrayGetValueAtIndex(sources, 0));
+            if (pSource) {
+                CFNumberRef currentCapacity = (CFNumberRef)CFDictionaryGetValue(pSource, CFSTR(kIOPSCurrentCapacityKey));
+                CFNumberRef maxCapacity = (CFNumberRef)CFDictionaryGetValue(pSource, CFSTR(kIOPSMaxCapacityKey));
 
-    if (CFArrayGetCount(sources) > 0) {
-        CFDictionaryRef pSource = IOPSGetPowerSourceDescription(blob, CFArrayGetValueAtIndex(sources, 0));
-        if (pSource) {
-            CFNumberRef currentCapacity = (CFNumberRef)CFDictionaryGetValue(pSource, CFSTR(kIOPSCurrentCapacityKey));
-            CFNumberRef maxCapacity = (CFNumberRef)CFDictionaryGetValue(pSource, CFSTR(kIOPSMaxCapacityKey));
-
-            if (currentCapacity && maxCapacity) {
-                int cur = 0, max = 0;
-                CFNumberGetValue(currentCapacity, kCFNumberIntType, &cur);
-                CFNumberGetValue(maxCapacity, kCFNumberIntType, &max);
-                if (max > 0) capacity = (cur * 100) / max;
+                if (currentCapacity && maxCapacity) {
+                    int cur = 0, max = 0;
+                    CFNumberGetValue(currentCapacity, kCFNumberIntType, &cur);
+                    CFNumberGetValue(maxCapacity, kCFNumberIntType, &max);
+                    if (max > 0) capacity = (cur * 100) / max;
+                }
             }
         }
+        CFRelease(sources);
     }
 
-    CFRelease(sources);
     CFRelease(blob);
     return capacity;
 #endif
@@ -244,7 +267,34 @@ QString SystemInfo::VirtualCameraUnavailableReason()
 #endif
 }
 
+void SystemInfo::SetBatteryLevelChangedCallback(std::function<void(float)> callback)
+{
+    std::lock_guard<std::mutex> lock(g_batteryCallbackMutex);
+    g_batteryChangedCallback = std::move(callback);
+}
+
 #ifdef Q_OS_ANDROID
+void SystemInfo::OnAndroidBatteryLevelChanged(const float level)
+{
+    if (level < 0.0f) {
+        return;
+    }
+
+    const float prev = g_cachedAndroidBatteryLevel.exchange(level, std::memory_order_acq_rel);
+    if (prev == level) {
+        return;
+    }
+
+    std::function<void(float)> cb;
+    {
+        std::lock_guard<std::mutex> lock(g_batteryCallbackMutex);
+        cb = g_batteryChangedCallback;
+    }
+    if (cb) {
+        cb(level);
+    }
+}
+
 void SystemInfo::SetAndroidContext(JNIEnv* env, jobject context)
 {
     if (!env || !context) {

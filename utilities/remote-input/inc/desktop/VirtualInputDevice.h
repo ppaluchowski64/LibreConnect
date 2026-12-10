@@ -7,20 +7,8 @@
 
 #elif __APPLE__
 
-    #include <AwaitableFlag.h>
-
     #include <CoreGraphics/CoreGraphics.h>
-
-    #include <asio.hpp>
-    #include <asio/awaitable.hpp>
-    #include <concurrentqueue.h>
-
-    #include <atomic>
-
-    struct KeyEvent {
-        int keyCode;
-        bool isPress;
-    };
+    #include <mutex>
 
 #endif
 
@@ -41,13 +29,8 @@ class VirtualInputDevice {
 
     #elif __APPLE__
 
+        std::mutex m_sourceMutex;
         CGEventSourceRef m_source = nullptr;
-
-        moodycamel::ConcurrentQueue<KeyEvent> m_eventQueue;
-        AwaitableFlag m_eventFlag;
-        std::atomic<bool> m_isRunning;
-
-        asio::awaitable<void> CoProcessEvents();
 
     #endif
 };

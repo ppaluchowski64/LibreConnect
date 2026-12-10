@@ -24,6 +24,54 @@ import androidx.core.net.toUri
 
 object SmsUtils {
     private const val tag = "SmsUtils"
+    private const val MAX_SMS_ROWS_FOR_SUMMARY = 2000
+    private const val MAX_MMS_ROWS_FOR_SUMMARY = 200
+    private const val MAX_MESSAGES_PER_THREAD = 250
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
+    private data class MmsPartsSummary(
+        val textBody: StringBuilder = StringBuilder(),
+        val attachments: MutableList<String> = mutableListOf()
+    )
+
+    private fun batchLoadMmsParts(context: Context, mmsIds: Collection<String>): Map<String, MmsPartsSummary> {
+        val result = HashMap<String, MmsPartsSummary>(mmsIds.size)
+        if (mmsIds.isEmpty()) return result
+
+        val uri = "content://mms/part".toUri()
+        val projection = arrayOf("_id", "mid", "ct", "text")
+        // Chunk IN (...) clauses to avoid SQLite parameter limits on low-end devices
+        for (chunk in mmsIds.chunked(100)) {
+            val selection = "mid IN (${chunk.joinToString(",") { "?" }})"
+            try {
+                context.contentResolver.query(uri, projection, selection, chunk.toTypedArray(), null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex("_id")
+                    val midIdx = cursor.getColumnIndex("mid")
+                    val ctIdx = cursor.getColumnIndex("ct")
+                    val textIdx = cursor.getColumnIndex("text")
+                    while (cursor.moveToNext()) {
+                        val mid = cursor.getString(midIdx) ?: continue
+                        val partId = cursor.getString(idIdx) ?: continue
+                        val ct = cursor.getString(ctIdx) ?: continue
+                        val summary = result.getOrPut(mid) { MmsPartsSummary() }
+                        if (ct == "text/plain") {
+                            val txt = if (textIdx >= 0) cursor.getString(textIdx) else null
+                            if (txt != null) {
+                                summary.textBody.append(txt)
+                            } else {
+                                summary.textBody.append(readTextFromPartUri(context, partId))
+                            }
+                        } else if (ct != "application/smil") {
+                            summary.attachments.add("content://mms/part/$partId")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "batchLoadMmsParts failed", e)
+            }
+        }
+        return result
+    }
     private fun hasPermission(context: Context, permission: String): Boolean {
         return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
     }
@@ -52,7 +100,7 @@ object SmsUtils {
         }
 
         return trimmed
-            .replace(Regex("\\s+"), " ")
+            .replace(WHITESPACE_REGEX, " ")
             .lowercase(Locale.ROOT)
     }
 
@@ -107,26 +155,26 @@ object SmsUtils {
                         val addressIndex = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
                         val dateIndex = cursor.getColumnIndex(Telephony.Sms.DATE)
                         val bodyIndex = cursor.getColumnIndex(Telephony.Sms.BODY)
+                        var scanned = 0
 
                         do {
                             val address = cursor.getString(addressIndex)
                             val date = cursor.getLong(dateIndex)
-                            val body = cursor.getString(bodyIndex).orEmpty()
                             val normalized = normalizeAddress(address)
 
-                            if (normalized.isEmpty()) continue
-
-                            if (!lastMessageTimes.containsKey(normalized)) {
+                            if (normalized.isNotEmpty() && !lastMessageTimes.containsKey(normalized)) {
+                                val body = cursor.getString(bodyIndex).orEmpty().take(160)
                                 lastMessageTimes[normalized] = date
                                 lastPreviews[normalized] = body
-                            }
 
-                            if (!contactsByKey.containsKey(normalized)) {
-                                val displayAddress = address?.trim().orEmpty()
-                                val visible = if (displayAddress.isNotEmpty()) displayAddress else normalized
-                                contactsByKey[normalized] = Pair(visible, visible)
+                                if (!contactsByKey.containsKey(normalized)) {
+                                    val displayAddress = address?.trim().orEmpty()
+                                    val visible = if (displayAddress.isNotEmpty()) displayAddress else normalized
+                                    contactsByKey[normalized] = Pair(visible, visible)
+                                }
                             }
-                        } while (cursor.moveToNext())
+                            ++scanned
+                        } while (scanned < MAX_SMS_ROWS_FOR_SUMMARY && cursor.moveToNext())
                     }
                 }
             } catch (e: SecurityException) {
@@ -139,12 +187,17 @@ object SmsUtils {
             val projection = arrayOf(Telephony.Mms._ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX)
             val sortOrder = "${Telephony.Mms.DATE} DESC"
 
+            data class MmsHeader(val id: String, val dateMs: Long, val box: Int, val normalizedAddr: String, val rawAddr: String)
+            val mmsCandidates = mutableListOf<MmsHeader>()
+            val seenMmsContacts = hashSetOf<String>()
+
             try {
                 context.contentResolver.query(uri, projection, null, null, sortOrder)?.use { cursor ->
                     if (cursor.moveToFirst()) {
                         val idIndex = cursor.getColumnIndex(Telephony.Mms._ID)
                         val dateIndex = cursor.getColumnIndex(Telephony.Mms.DATE)
                         val boxIndex = cursor.getColumnIndex(Telephony.Mms.MESSAGE_BOX)
+                        var scanned = 0
 
                         do {
                             val mmsId = cursor.getString(idIndex)
@@ -153,29 +206,41 @@ object SmsUtils {
                             val address = getMmsConversationAddress(context, mmsId, box)
                             val normalized = normalizeAddress(address)
 
-                            if (normalized.isEmpty()) continue
-
-                            if (!lastMessageTimes.containsKey(normalized) || date > (lastMessageTimes[normalized] ?: 0L)) {
-                                val textBody = getMmsTextBody(context, mmsId).trim()
-                                val attachments = getMmsAttachments(context, mmsId)
-                                lastMessageTimes[normalized] = date
-                                lastPreviews[normalized] = if (textBody.isNotEmpty()) {
-                                    textBody
-                                } else if (attachments.isNotEmpty()) {
-                                    context.getString(R.string.mms_attachment)
-                                } else {
-                                    context.getString(R.string.mms)
+                            if (normalized.isNotEmpty() && !seenMmsContacts.contains(normalized)) {
+                                seenMmsContacts.add(normalized)
+                                if (!lastMessageTimes.containsKey(normalized) || date > (lastMessageTimes[normalized] ?: 0L)) {
+                                    mmsCandidates.add(MmsHeader(mmsId, date, box, normalized, address?.trim().orEmpty()))
+                                } else if (!contactsByKey.containsKey(normalized)) {
+                                    val visible = address?.trim().orEmpty().ifEmpty { normalized }
+                                    contactsByKey[normalized] = Pair(visible, visible)
                                 }
                             }
-
-                            if (!contactsByKey.containsKey(normalized)) {
-                                val visible = address?.trim().orEmpty().ifEmpty { normalized }
-                                contactsByKey[normalized] = Pair(visible, visible)
-                            }
-                        } while (cursor.moveToNext())
+                            ++scanned
+                        } while (scanned < MAX_MMS_ROWS_FOR_SUMMARY && cursor.moveToNext())
                     }
                 }
             } catch (_: SecurityException) {
+            }
+
+            if (mmsCandidates.isNotEmpty()) {
+                val partsByMid = batchLoadMmsParts(context, mmsCandidates.map { it.id })
+                for (hdr in mmsCandidates) {
+                    val parts = partsByMid[hdr.id]
+                    val textBody = parts?.textBody?.toString()?.trim().orEmpty()
+                    val hasAttachments = parts?.attachments?.isNotEmpty() == true
+                    lastMessageTimes[hdr.normalizedAddr] = hdr.dateMs
+                    lastPreviews[hdr.normalizedAddr] = if (textBody.isNotEmpty()) {
+                        textBody.take(160)
+                    } else if (hasAttachments) {
+                        context.getString(R.string.mms_attachment)
+                    } else {
+                        context.getString(R.string.mms)
+                    }
+                    if (!contactsByKey.containsKey(hdr.normalizedAddr)) {
+                        val visible = hdr.rawAddr.ifEmpty { hdr.normalizedAddr }
+                        contactsByKey[hdr.normalizedAddr] = Pair(visible, visible)
+                    }
+                }
             }
         }
 
@@ -222,17 +287,19 @@ object SmsUtils {
                     Telephony.Sms.TYPE
                 )
                 context.contentResolver.query(
-                    smsUri, projection, "thread_id = ?", arrayOf(threadId.toString()), null
+                    smsUri, projection, "thread_id = ?", arrayOf(threadId.toString()), "${Telephony.Sms.DATE} DESC"
                 )?.use { cursor ->
                     val bodyIndex = cursor.getColumnIndex(Telephony.Sms.BODY)
                     val dateIndex = cursor.getColumnIndex(Telephony.Sms.DATE)
                     val typeIndex = cursor.getColumnIndex(Telephony.Sms.TYPE)
+                    var count = 0
 
-                    while (cursor.moveToNext()) {
+                    while (count < MAX_MESSAGES_PER_THREAD && cursor.moveToNext()) {
                         val body = cursor.getString(bodyIndex) ?: ""
                         val timestamp = cursor.getLong(dateIndex)
                         val type = cursor.getInt(typeIndex)
                         messages.add(Pair(timestamp, "v2|$type|$timestamp|$body"))
+                        ++count
                     }
                 }
             } catch (e: Exception) {
@@ -246,27 +313,36 @@ object SmsUtils {
                     Telephony.Mms.DATE,
                     Telephony.Mms.MESSAGE_BOX
                 )
+                data class ThreadMmsRow(val id: String, val timestamp: Long, val type: Int)
+                val mmsRows = mutableListOf<ThreadMmsRow>()
                 context.contentResolver.query(
-                    mmsUri, projection, "thread_id = ?", arrayOf(threadId.toString()), null
+                    mmsUri, projection, "thread_id = ?", arrayOf(threadId.toString()), "${Telephony.Mms.DATE} DESC"
                 )?.use { cursor ->
                     val idIndex = cursor.getColumnIndex(Telephony.Mms._ID)
                     val dateIndex = cursor.getColumnIndex(Telephony.Mms.DATE)
                     val msgBoxIndex = cursor.getColumnIndex(Telephony.Mms.MESSAGE_BOX)
+                    var count = 0
 
-                    while (cursor.moveToNext()) {
+                    while (count < MAX_MESSAGES_PER_THREAD && cursor.moveToNext()) {
                         val mmsId = cursor.getString(idIndex)
-                        // MMS timestamps are in seconds; convert to ms to match SMS
                         val timestamp = cursor.getLong(dateIndex) * 1000
                         val type = cursor.getInt(msgBoxIndex)
+                        mmsRows.add(ThreadMmsRow(mmsId, timestamp, type))
+                        ++count
+                    }
+                }
 
-                        val body = getMmsTextBody(context, mmsId)
-                        val attachments = getMmsAttachments(context, mmsId)
-
+                if (mmsRows.isNotEmpty()) {
+                    val partsByMid = batchLoadMmsParts(context, mmsRows.map { it.id })
+                    for (row in mmsRows) {
+                        val parts = partsByMid[row.id]
+                        val body = parts?.textBody?.toString().orEmpty()
+                        val attachments = parts?.attachments.orEmpty()
                         if (attachments.isEmpty()) {
-                            messages.add(Pair(timestamp, "v2|$type|$timestamp|$body"))
+                            messages.add(Pair(row.timestamp, "v2|${row.type}|${row.timestamp}|$body"))
                         } else {
                             val attachStr = attachments.joinToString(";")
-                            messages.add(Pair(timestamp, "mms|$type|$timestamp|$body|$attachStr"))
+                            messages.add(Pair(row.timestamp, "mms|${row.type}|${row.timestamp}|$body|$attachStr"))
                         }
                     }
                 }
@@ -283,13 +359,14 @@ object SmsUtils {
             )
 
             try {
-                context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                context.contentResolver.query(uri, projection, null, null, "${Telephony.Sms.DATE} DESC")?.use { cursor ->
                     val addressIndex = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
                     val bodyIndex = cursor.getColumnIndex(Telephony.Sms.BODY)
                     val dateIndex = cursor.getColumnIndex(Telephony.Sms.DATE)
                     val typeIndex = cursor.getColumnIndex(Telephony.Sms.TYPE)
+                    var matched = 0
 
-                    while (cursor.moveToNext()) {
+                    while (matched < MAX_MESSAGES_PER_THREAD && cursor.moveToNext()) {
                         val address = cursor.getString(addressIndex)
                         if (normalizeAddress(address) != normalizedTarget) continue
 
@@ -297,6 +374,7 @@ object SmsUtils {
                         val timestamp = cursor.getLong(dateIndex)
                         val type = cursor.getInt(typeIndex)
                         messages.add(Pair(timestamp, "v2|$type|$timestamp|$body"))
+                        ++matched
                     }
                 }
             } catch (e: Exception) {
@@ -304,7 +382,7 @@ object SmsUtils {
             }
         }
 
-        return messages.sortedByDescending { it.first }.map { it.second }
+        return messages.sortedByDescending { it.first }.take(MAX_MESSAGES_PER_THREAD).map { it.second }
     }
 
     @JvmStatic
@@ -320,7 +398,12 @@ object SmsUtils {
                 @Suppress("DEPRECATION")
                 SmsManager.getDefault()
             }
-            smsManager.sendTextMessage(targetNumber, null, message, null, null)
+            val parts = smsManager.divideMessage(message)
+            if (parts.size > 1) {
+                smsManager.sendMultipartTextMessage(targetNumber, null, parts, null, null)
+            } else {
+                smsManager.sendTextMessage(targetNumber, null, message, null, null)
+            }
             true
         } catch (e: Exception) {
             false

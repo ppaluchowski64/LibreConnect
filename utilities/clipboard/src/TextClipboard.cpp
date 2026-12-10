@@ -1,10 +1,13 @@
 #include "TextClipboard.h"
 
 #include <string>
+#include <string_view>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <mutex>
+#include <thread>
 
 #include <QGuiApplication>
 #include <QClipboard>
@@ -23,9 +26,22 @@
 #endif
 
 static QMetaObject::Connection clipboardConnection;
-static std::string lastText;
+static uint64_t lastTextHash{0};
+static size_t lastTextSize{0};
+static bool hasLastTextHash{false};
 static std::function<void()> currentCallback;
 static std::mutex clipboardMutex;
+
+namespace {
+uint64_t HashClipboardText(const std::string_view text) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+}
 
 #ifdef __ANDROID__
 namespace
@@ -217,7 +233,9 @@ bool TextClipboard::Set(const std::string& text) {
 
     {
         std::lock_guard lock(clipboardMutex);
-        lastText = text;
+        lastTextHash = HashClipboardText(text);
+        lastTextSize = text.size();
+        hasLastTextHash = true;
     }
 
 #ifdef __ANDROID__
@@ -241,22 +259,25 @@ bool TextClipboard::Set(const std::string& text) {
 
     return CallSetClipboardText(context, text);
 #else
+    #if defined(__linux__) && !defined(__ANDROID__)
+        // Run wl-copy directly off GUI thread so Wayland clipboard writes never freeze Qt UI
+        if (IsWayland() && HasWlClipboard()) {
+            if (FILE* pipe = popen("wl-copy", "w")) {
+                fwrite(text.c_str(), 1, text.size(), pipe);
+                pclose(pipe);
+                return true;
+            }
+        }
+    #endif
+
     if (!QGuiApplication::instance())
         return false;
 
     auto setLogic = [text]() {
-        #if defined(__linux__) && !defined(__ANDROID__)
-            if (IsWayland() && HasWlClipboard()) {
-                if (FILE* pipe = popen("wl-copy", "w")) {
-                    fwrite(text.c_str(), 1, text.size(), pipe);
-                    pclose(pipe);
-                    return;
-                }
-            }
-        #endif
-
         QClipboard* const clipboard = QGuiApplication::clipboard();
-        clipboard->setText(QString::fromUtf8(text.c_str()));
+        if (clipboard) {
+            clipboard->setText(QString::fromUtf8(text.c_str()));
+        }
     };
 
     if (QThread::currentThread() != QGuiApplication::instance()->thread())
@@ -277,46 +298,29 @@ std::string TextClipboard::Get() {
 
     return CallGetClipboardText(context);
 #else
-    if (!QGuiApplication::instance()) {
-        #if defined(__linux__) && !defined(__ANDROID__)
-            if (IsWayland() && HasWlClipboard()) {
-                std::string result;
-                char buffer[256];
-
-                if (FILE* pipe = popen("wl-paste -n", "r")) {
-                    while (fgets(buffer, sizeof(buffer), pipe)) {
-                        result += buffer;
-                    }
-
-                    pclose(pipe);
+    #if defined(__linux__) && !defined(__ANDROID__)
+        // Run wl-paste directly off GUI thread so Wayland clipboard reads never freeze Qt UI
+        if (IsWayland() && HasWlClipboard()) {
+            std::string result;
+            char buffer[4096];
+            if (FILE* pipe = popen("wl-paste -n", "r")) {
+                size_t n = 0;
+                while ((n = fread(buffer, 1, sizeof(buffer), pipe)) > 0) {
+                    result.append(buffer, n);
                 }
-
-                return result;
+                pclose(pipe);
             }
-        #endif
+            return result;
+        }
+    #endif
+
+    if (!QGuiApplication::instance()) {
         return {};
     }
 
     auto getLogic = []() -> std::string {
-        #if defined(__linux__) && !defined(__ANDROID__)
-            if (IsWayland() && HasWlClipboard()) {
-                std::string result;
-                char buffer[256];
-
-                if (FILE* pipe = popen("wl-paste -n", "r")) {
-                    while (fgets(buffer, sizeof(buffer), pipe)) {
-                        result += buffer;
-                    }
-
-                    pclose(pipe);
-                }
-
-                return result;
-            }
-        #endif
-
         const QClipboard* const clipboard = QGuiApplication::clipboard();
-        return clipboard->text().toStdString();
+        return clipboard ? clipboard->text().toStdString() : std::string{};
     };
 
     if (QThread::currentThread() != QGuiApplication::instance()->thread()) {
@@ -375,6 +379,15 @@ bool TextClipboard::Has() {
 }
 
 void TextClipboard::AddClipboardUpdateListener(std::function<void()>&& callback) {
+    if (!callback) {
+        return;
+    }
+    AddClipboardUpdateListener([cb = std::move(callback)](std::string) {
+        cb();
+    });
+}
+
+void TextClipboard::AddClipboardUpdateListener(std::function<void(std::string)>&& callback) {
     if (!callback)
         return;
 
@@ -392,15 +405,20 @@ void TextClipboard::AddClipboardUpdateListener(std::function<void()>&& callback)
 
         auto wrapper = [cb = std::move(cb)]() {
             std::string currentText = TextClipboard::Get();
+            const uint64_t h = HashClipboardText(currentText);
+            const size_t sz = currentText.size();
 
             {
                 std::lock_guard lock(clipboardMutex);
-                if (currentText == lastText) {
+                if (hasLastTextHash && sz == lastTextSize && h == lastTextHash) {
                     return;
                 }
+                lastTextHash = h;
+                lastTextSize = sz;
+                hasLastTextHash = true;
             }
 
-            cb();
+            cb(std::move(currentText));
         };
 
         #ifdef __ANDROID__
@@ -421,7 +439,10 @@ void TextClipboard::AddClipboardUpdateListener(std::function<void()>&& callback)
 
                 QObject::connect(wlpasteProcess, &QProcess::readyReadStandardOutput, [wrapper]() {
                     wlpasteProcess->readAllStandardOutput();
-                    wrapper();
+                    // Read wl-paste off the Qt GUI thread so clipboard change events never stall UI rendering
+                    std::thread([wrapper]() {
+                        wrapper();
+                    }).detach();
                 });
 
                 wlpasteProcess->start("wl-paste", QStringList() << "--watch" << "echo" << "1");

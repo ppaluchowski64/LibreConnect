@@ -15,8 +15,8 @@
 #include <chrono>
 #include <algorithm>
 
-constexpr size_t FUTURES_WAIT_DELAY = 10;
-constexpr std::chrono::milliseconds MEDIA_INFO_POLL_INTERVAL{1800};
+constexpr std::chrono::milliseconds MEDIA_INFO_POLL_PLAYING{3500};
+constexpr std::chrono::milliseconds MEDIA_INFO_POLL_IDLE{10000};
 
 namespace {
     std::atomic<bool> g_mirroringEnabled{false};
@@ -102,7 +102,6 @@ void RemoteInputModule::EnableResponseCallbacks() {
         instance->m_peerModuleEnabled.store(peerEnabled);
     });
     ConnectionManager::AddResponseHandler(PC_PackageType::REMOTE_INPUT_MODULE_MEDIA_INFO_UPDATE, [instance](PC_Package&& package) mutable {
-        (void)instance;
         const std::string title = package->GetValue<std::string>();
         const std::string artist = package->GetValue<std::string>();
         const std::string collection = package->GetValue<std::string>();
@@ -120,6 +119,26 @@ void RemoteInputModule::EnableResponseCallbacks() {
             coverBytes = package->GetValue<std::vector<uint8_t>>();
             volume = package->GetValue<int>();
         } catch (...) {}
+
+        instance->m_remoteMediaPlaying.store(playing, std::memory_order_relaxed);
+
+        // Reuse cached cover bytes when desktop omits unchanged cover art for the same track
+        const std::string trackKey = title + "\x1f" + artist + "\x1f" + collection;
+        {
+            std::lock_guard<std::mutex> lock(instance->m_cachedCoverMutex);
+            if (title.empty() && artist.empty()) {
+                instance->m_cachedTrackKey.clear();
+                instance->m_cachedCoverBytes.clear();
+            } else if (!coverBytes.empty()) {
+                instance->m_cachedTrackKey = trackKey;
+                instance->m_cachedCoverBytes = coverBytes;
+            } else if (trackKey == instance->m_cachedTrackKey && !instance->m_cachedCoverBytes.empty()) {
+                coverBytes = instance->m_cachedCoverBytes;
+            } else if (trackKey != instance->m_cachedTrackKey) {
+                instance->m_cachedTrackKey = trackKey;
+                instance->m_cachedCoverBytes.clear();
+            }
+        }
 
 #ifdef ANDROID_DEVICE
         if (title.empty() && artist.empty()) {
@@ -235,30 +254,39 @@ asio::awaitable<void> RemoteInputModule::OnEnable() {
         });
     });
 
-    asio::steady_timer timer(m_context.get_executor());
-    auto lastRequestTime = std::chrono::steady_clock::now() - MEDIA_INFO_POLL_INTERVAL;
-
-    while (!ShouldAbortEnable()) {
-        if (ShouldAbortEnable()) {
-            co_return;
-        }
-
-        auto now = std::chrono::steady_clock::now();
-        if (now - lastRequestTime >= MEDIA_INFO_POLL_INTERVAL) {
+    const uint64_t pollGen = m_pollGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    asio::co_spawn(m_context, [instance, pollGen]() -> asio::awaitable<void> {
+        asio::steady_timer timer(instance->m_context.get_executor());
+        // Fetch initial media snapshot immediately, then sleep adaptively (3.5s playing / 10s idle)
+        while (instance->m_pollGeneration.load(std::memory_order_acquire) == pollGen &&
+               !instance->ShouldAbortEnable()) {
             if (ConnectionManager::GetConnectionState() == ConnectionState::CONNECTED) {
                 RequestMediaInfo();
             }
-            lastRequestTime = now;
+            const auto waitInterval = instance->m_remoteMediaPlaying.load(std::memory_order_relaxed)
+                ? MEDIA_INFO_POLL_PLAYING
+                : MEDIA_INFO_POLL_IDLE;
+            timer.expires_after(waitInterval);
+            asio::error_code ec;
+            co_await timer.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+            if (ec) {
+                co_return;
+            }
         }
-
-        timer.expires_after(std::chrono::milliseconds(FUTURES_WAIT_DELAY));
-        co_await timer.async_wait();
-    }
+    }, asio::detached);
 
     co_return;
 }
 
 asio::awaitable<void> RemoteInputModule::OnDisable() {
+    m_pollGeneration.fetch_add(1, std::memory_order_acq_rel);
+    m_remoteMediaPlaying.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(m_cachedCoverMutex);
+        m_cachedTrackKey.clear();
+        m_cachedCoverBytes.clear();
+        m_cachedCoverBytes.shrink_to_fit();
+    }
 #ifdef ANDROID_DEVICE
     MediaNotificationManager::Hide();
     MediaNotificationManager::SetActionCallback(nullptr);
@@ -272,6 +300,7 @@ asio::awaitable<void> RemoteInputModule::OnDisable() {
 }
 
 asio::awaitable<void> RemoteInputModule::OnShutdown() {
+    m_pollGeneration.fetch_add(1, std::memory_order_acq_rel);
     co_return;
 }
 

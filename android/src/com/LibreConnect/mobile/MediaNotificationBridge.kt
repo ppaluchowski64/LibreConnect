@@ -22,6 +22,15 @@ class MediaNotificationBridge {
         @Volatile
         var mediaSession: MediaSession? = null
 
+        private var cachedCoverHash: Int = 0
+        private var cachedCoverSize: Int = 0
+        private var cachedCoverBitmap: Bitmap? = null
+        private var lastMetaKey: String = ""
+        private var lastNotifTitle: String = ""
+        private var lastNotifArtist: String = ""
+        private var lastNotifPlaying: Boolean? = null
+        private var lastNotifCoverHash: Int = 0
+
         @JvmStatic
         fun show(context: Context) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -36,12 +45,43 @@ class MediaNotificationBridge {
             mediaSession?.isActive = false
             mediaSession?.release()
             mediaSession = null
+            cachedCoverHash = 0
+            cachedCoverSize = 0
+            cachedCoverBitmap = null
+            lastMetaKey = ""
+            lastNotifTitle = ""
+            lastNotifArtist = ""
+            lastNotifPlaying = null
+            lastNotifCoverHash = 0
         }
 
         @JvmStatic
         fun updateMetadata(context: Context, title: String, artist: String, album: String, durationMicros: Long, coverBytes: ByteArray?) {
             val session = getMediaSession(context.applicationContext)
-            val cover = decodeCover(coverBytes)
+            val coverHash = coverBytes?.contentHashCode() ?: 0
+            val coverSize = coverBytes?.size ?: 0
+            val metaKey = "$title|$artist|$album|$durationMicros|$coverHash|$coverSize"
+            if (metaKey == lastMetaKey) {
+                return
+            }
+            lastMetaKey = metaKey
+
+            val cover = if (coverBytes != null && coverBytes.isNotEmpty()) {
+                if (coverHash == cachedCoverHash && coverSize == cachedCoverSize && cachedCoverBitmap != null) {
+                    cachedCoverBitmap
+                } else {
+                    decodeCover(coverBytes).also {
+                        cachedCoverHash = coverHash
+                        cachedCoverSize = coverSize
+                        cachedCoverBitmap = it
+                    }
+                }
+            } else {
+                cachedCoverHash = 0
+                cachedCoverSize = 0
+                cachedCoverBitmap = null
+                null
+            }
 
             val metadata = MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title.ifEmpty { context.getString(R.string.unknown_track) })
@@ -57,7 +97,10 @@ class MediaNotificationBridge {
                 .build()
 
             session.setMetadata(metadata)
-            updateNotification(context, title, artist, cover)
+            // Notification will be posted/refreshed once in updatePlaybackState (or if state unchanged, refresh here)
+            if (lastNotifPlaying != null) {
+                updateNotificationIfChanged(context, title, artist, cover, lastNotifPlaying!!, coverHash)
+            }
         }
 
         @JvmStatic
@@ -79,7 +122,27 @@ class MediaNotificationBridge {
             val metadata = session.controller.metadata
             val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
             val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
-            val cover = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            updateNotificationIfChanged(context, title, artist, cachedCoverBitmap, isPlaying, cachedCoverHash)
+        }
+
+        private fun updateNotificationIfChanged(
+            context: Context,
+            title: String,
+            artist: String,
+            cover: Bitmap?,
+            isPlaying: Boolean,
+            coverHash: Int
+        ) {
+            if (title == lastNotifTitle &&
+                artist == lastNotifArtist &&
+                lastNotifPlaying == isPlaying &&
+                coverHash == lastNotifCoverHash) {
+                return
+            }
+            lastNotifTitle = title
+            lastNotifArtist = artist
+            lastNotifPlaying = isPlaying
+            lastNotifCoverHash = coverHash
             updateNotification(context, title, artist, cover, isPlaying)
         }
 

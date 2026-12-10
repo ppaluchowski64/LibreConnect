@@ -162,13 +162,48 @@ void SmsBridgeModule::EnableResponseCallbacks() {
     ConnectionManager::AddResponseHandler(PC_PackageType::SMS_BRIDGE_MODULE_FETCH_ALL_CONTACTS_REQUEST, [instance](PC_Package&& package) mutable {
         const size_t requestID = package->GetValue<size_t>();
         Debug::Log("SmsBridgeModule: Received fetch contacts request. RequestID: {}", requestID);
-        ConnectionManager::SendRequestResponse(requestID, PC_PackageType::SMS_BRIDGE_MODULE_FETCH_ALL_CONTACTS_RESPONSE, SmsUtilsWrapper::GetContactList());
+        ThreadPool::Post([requestID]() {
+            auto contacts = SmsUtilsWrapper::GetContactList();
+            // Enforce MAX_PACKAGE_SIZE ceiling safely so huge contact books never fail Package::Create
+            constexpr size_t kMaxPayloadBytes = MAX_PACKAGE_SIZE - 512;
+            size_t totalBytes = sizeof(uint32_t);
+            size_t keepCount = 0;
+            for (const auto& c : contacts) {
+                const size_t entryBytes = sizeof(uint32_t) * 2 + c.first.size() + c.second.size();
+                if (totalBytes + entryBytes > kMaxPayloadBytes) {
+                    break;
+                }
+                totalBytes += entryBytes;
+                ++keepCount;
+            }
+            if (keepCount < contacts.size()) {
+                contacts.resize(keepCount);
+            }
+            ConnectionManager::SendRequestResponse(requestID, PC_PackageType::SMS_BRIDGE_MODULE_FETCH_ALL_CONTACTS_RESPONSE, contacts);
+        });
     });
     ConnectionManager::AddResponseHandler(PC_PackageType::SMS_BRIDGE_MODULE_FETCH_ALL_MESSAGES_REQUEST, [instance](PC_Package&& package) mutable {
         const size_t requestID   = package->GetValue<size_t>();
         const std::string target = package->GetValue<std::string>();
         Debug::Log("SmsBridgeModule: Received fetch messages request for {}. RequestID: {}", target, requestID);
-        ConnectionManager::SendRequestResponse(requestID, PC_PackageType::SMS_BRIDGE_MODULE_FETCH_ALL_MESSAGES_RESPONSE, SmsUtilsWrapper::GetMessagesFromNumber(target));
+        ThreadPool::Post([requestID, target]() {
+            auto messages = SmsUtilsWrapper::GetMessagesFromNumber(target);
+            constexpr size_t kMaxPayloadBytes = MAX_PACKAGE_SIZE - 512;
+            size_t totalBytes = sizeof(uint32_t);
+            size_t keepCount = 0;
+            for (const auto& m : messages) {
+                const size_t entryBytes = sizeof(uint32_t) + m.size();
+                if (totalBytes + entryBytes > kMaxPayloadBytes) {
+                    break;
+                }
+                totalBytes += entryBytes;
+                ++keepCount;
+            }
+            if (keepCount < messages.size()) {
+                messages.resize(keepCount);
+            }
+            ConnectionManager::SendRequestResponse(requestID, PC_PackageType::SMS_BRIDGE_MODULE_FETCH_ALL_MESSAGES_RESPONSE, messages);
+        });
     });
     ConnectionManager::AddResponseHandler(PC_PackageType::SMS_BRIDGE_MODULE_SEND_SMS_REQUEST, [instance](PC_Package&& package) mutable {
         const size_t requestID   = package->GetValue<size_t>();
@@ -176,9 +211,11 @@ void SmsBridgeModule::EnableResponseCallbacks() {
         const std::string body   = package->GetValue<std::string>();
 
         Debug::Log("SmsBridgeModule: Received send SMS request to {}. RequestID: {}", target, requestID);
-        const bool result = SmsUtilsWrapper::SendSMS(target, body);
-        Debug::Log("SmsBridgeModule: Send SMS to {} result: {}", target, result);
-        ConnectionManager::SendRequestResponse(requestID, PC_PackageType::SMS_BRIDGE_MODULE_SEND_SMS_RESPONSE, result);
+        ThreadPool::Post([requestID, target, body]() {
+            const bool result = SmsUtilsWrapper::SendSMS(target, body);
+            Debug::Log("SmsBridgeModule: Send SMS to {} result: {}", target, result);
+            ConnectionManager::SendRequestResponse(requestID, PC_PackageType::SMS_BRIDGE_MODULE_SEND_SMS_RESPONSE, result);
+        });
     });
     ConnectionManager::AddAwaitableResponseHandler(PC_PackageType::SMS_BRIDGE_MODULE_MMS_FILE_CONTENT_REQUEST, [instance](PC_Package&& package) mutable -> asio::awaitable<void> {
         const size_t requestID   = package->GetValue<size_t>();
@@ -265,6 +302,8 @@ void SmsBridgeModule::EnableResponseCallbacks() {
         );
 
         co_await channel->SendFile(attachmentPath);
+        std::error_code removeEc;
+        std::filesystem::remove(attachmentPath, removeEc);
     });
 }
 
@@ -331,16 +370,6 @@ asio::awaitable<void> SmsBridgeModule::OnEnable() {
 
     ConnectionManager::Send(PC_PackageType::SMS_BRIDGE_MODULE_ENABLE);
     ConnectionManager::Send(PC_PackageType::SMS_BRIDGE_MODULE_STATE_CHANGED, true);
-
-    while (!ShouldAbortEnable()) {
-        if (ShouldAbortEnable()) {
-            co_return;
-        }
-
-        timer.expires_after(std::chrono::milliseconds(FUTURES_WAIT_DELAY));
-        co_await timer.async_wait();
-    }
-
     co_return;
 }
 

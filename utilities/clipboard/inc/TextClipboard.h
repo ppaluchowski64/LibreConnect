@@ -10,6 +10,7 @@ class TextClipboard {
         static std::string Get();
         static bool Has();
         static void AddClipboardUpdateListener(std::function<void()>&& callback);
+        static void AddClipboardUpdateListener(std::function<void(std::string)>&& callback);
         static void RemoveClipboardUpdateListener();
 
     private:

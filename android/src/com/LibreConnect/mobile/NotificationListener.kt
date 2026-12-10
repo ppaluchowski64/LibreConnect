@@ -10,6 +10,13 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.LruCache
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -30,10 +37,21 @@ import org.qtproject.qt.android.bindings.QtActivity
 class NotificationListener : NotificationListenerService() {
     private val tag = "NotificationListener"
     private val extraSubstituteAppNameKey = "android.substName"
-    private val trackedNotificationKeys = mutableSetOf<String>()
+    private val trackedNotificationKeys = ConcurrentHashMap.newKeySet<String>()
+    private val appNameCache = ConcurrentHashMap<String, String>()
+    private val pendingDebouncedNotifications = ConcurrentHashMap<String, ScheduledFuture<*>>()
+    private val smallIconCache = object : LruCache<String, ByteArray>(2 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+    @Volatile
     private var initialSyncCompleted = false
     private var mediaSessionManager: MediaSessionManager? = null
     private var currentMediaController: MediaController? = null
+    private var lastMediaTrackKey: String = ""
+    private var lastMediaCoverBytes: ByteArray? = null
+    private val workerExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "NotificationListenerWorker").apply { isDaemon = true }
+    }
 
     external fun onNotificationReceivedCPP(key: String, appName: String?, title: String?, content: String?, timestamp: Long, dismissable: Boolean, largeIconBytes: ByteArray?, mainImage: ByteArray?)
     external fun onNotificationRemovedCPP(key: String)
@@ -110,41 +128,19 @@ class NotificationListener : NotificationListenerService() {
 
         private fun ensureNativeLoaded(service: NotificationListenerService): Boolean {
             if (nativeLoaded) return true
+            // Do not cold-load Qt+OpenSSL+C++ native libraries into RAM on random OS notifications
+            // while MainService is not active!
+            if (MainService.getActiveContext() == null) {
+                return false
+            }
 
             synchronized(this) {
                 if (nativeLoaded) return true
-
-                val candidates = mutableListOf("LibreConnectNative")
-                Build.SUPPORTED_ABIS.forEach { abi ->
-                    candidates.add("LibreConnectNative_$abi")
+                if (MainService.getActiveContext() == null) return false
+                if (MainService.ensureNativeLoaded(service.applicationContext)) {
+                    nativeLoaded = true
+                    return true
                 }
-
-                for (candidate in candidates) {
-                    try {
-                        System.loadLibrary(candidate)
-                        nativeLoaded = true
-                        Log.i("NotificationListener", "Loaded native library via System.loadLibrary: $candidate")
-                        return true
-                    } catch (_: UnsatisfiedLinkError) {
-                        // Try next candidate.
-                    }
-                }
-
-                val nativeDir = service.applicationInfo.nativeLibraryDir
-                val fallback = File(nativeDir).listFiles()
-                    ?.firstOrNull { it.isFile && it.name.startsWith("libLibreConnectNative") && it.name.endsWith(".so") }
-                if (fallback != null) {
-                    try {
-                        System.load(fallback.absolutePath)
-                        nativeLoaded = true
-                        Log.i("NotificationListener", "Loaded native library via absolute path: ${fallback.name}")
-                        return true
-                    } catch (e: UnsatisfiedLinkError) {
-                        Log.e("NotificationListener", "Failed to load native library from ${fallback.absolutePath}", e)
-                    }
-                }
-
-                Log.e("NotificationListener", "Unable to load LibreConnect native library. nativeLibraryDir=$nativeDir")
                 return false
             }
         }
@@ -159,6 +155,9 @@ class NotificationListener : NotificationListenerService() {
 
     override fun onDestroy() {
         stopMediaSessionTracking()
+        pendingDebouncedNotifications.values.forEach { it.cancel(false) }
+        pendingDebouncedNotifications.clear()
+        workerExecutor.shutdownNow()
         instance = null
         super.onDestroy()
         Log.i(tag, "Notification listener destroyed.")
@@ -166,18 +165,37 @@ class NotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (!ensureNativeLoaded(this)) {
-            Log.e(tag, "Skipping notification posted callback because native library is not loaded.")
+            return
+        }
+
+        if (shouldIgnoreNotification(sbn)) {
+            trackedNotificationKeys.remove(sbn.key)
             return
         }
 
         if (!initialSyncCompleted) {
-            syncActiveNotificationsToCpp(force = true)
-            if (initialSyncCompleted) {
-                return
+            workerExecutor.execute {
+                syncActiveNotificationsToCpp(force = true)
             }
+            return
         }
 
-        dispatchNotificationPosted(sbn)
+        // Debounce rapid ongoing/progress updates to the same notification key (350ms latest-wins)
+        val key = sbn.key
+        val isOngoingOrProgress = (sbn.notification.flags and Notification.FLAG_ONGOING_EVENT) != 0 ||
+            sbn.notification.extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0
+        pendingDebouncedNotifications.remove(key)?.cancel(false)
+        if (isOngoingOrProgress) {
+            val future = workerExecutor.schedule({
+                pendingDebouncedNotifications.remove(key)
+                dispatchNotificationPosted(sbn)
+            }, 350, TimeUnit.MILLISECONDS)
+            pendingDebouncedNotifications[key] = future
+        } else {
+            workerExecutor.execute {
+                dispatchNotificationPosted(sbn)
+            }
+        }
     }
 
     override fun onListenerConnected() {
@@ -186,11 +204,12 @@ class NotificationListener : NotificationListenerService() {
         startMediaSessionTracking()
 
         if (!ensureNativeLoaded(this)) {
-            Log.e(tag, "Skipping listener sync because native library is not loaded.")
             return
         }
 
-        syncActiveNotificationsToCpp(force = true)
+        workerExecutor.execute {
+            syncActiveNotificationsToCpp(force = true)
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -262,7 +281,6 @@ class NotificationListener : NotificationListenerService() {
 
     private fun sendTrackInfo() {
         if (!ensureNativeLoaded(this)) {
-            Log.e(tag, "Skipping media track callback because native library is not loaded.")
             return
         }
 
@@ -277,14 +295,16 @@ class NotificationListener : NotificationListenerService() {
         val positionMs = state?.position ?: 0L
         val isPlaying = state?.state == PlaybackState.STATE_PLAYING
 
-        var coverData: ByteArray? = null
         val bitmap = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
 
-        if (bitmap != null) {
-            val stream = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 80, stream)
-            coverData = stream.toByteArray()
+        val trackKey = "$title|$artist|$album|$durationMs|${bitmap?.generationId ?: 0}"
+        val coverData: ByteArray? = if (trackKey == lastMediaTrackKey) {
+            lastMediaCoverBytes
+        } else {
+            lastMediaTrackKey = trackKey
+            lastMediaCoverBytes = bitmap?.let { encodeScaledJpeg(it, 256, 75, recycleInput = false) }
+            lastMediaCoverBytes
         }
 
         try {
@@ -361,19 +381,21 @@ class NotificationListener : NotificationListenerService() {
                 }
 
                 if (bitmap != null) {
-                    mainImageBytes = if (bitmap.width > 1024) {
-                        val aspectRatio = bitmap.height.toDouble() / bitmap.width.toDouble()
-                        val scaledBitmap = bitmap.scale(1024, (1024 * aspectRatio).toInt())
-                        bitmapToByteArray(scaledBitmap)
-                    } else {
-                        bitmapToByteArray(bitmap)
-                    }
+                    // Downscale bigPicture to max 512px and encode JPEG Q=75 (~25-50KB vs 1-3MB PNG!)
+                    mainImageBytes = encodeScaledJpeg(bitmap, 512, 75, recycleInput = false)
                 }
             }
 
-            val iconBitmap = bitmapFromIcon(largeIcon, key, "large")
-                ?: bitmapFromIcon(notification.smallIcon, key, "small")
-            val iconBytes: ByteArray? = iconBitmap?.let { bitmapToByteArray(it) }
+            val iconBytes: ByteArray? = if (largeIcon != null) {
+                bitmapFromIcon(largeIcon, key, "large")?.let { encodeScaledPng(it, 96) }
+            } else {
+                val pkgIconKey = "${sbn.packageName}:${notification.smallIcon?.resId ?: 0}"
+                smallIconCache.get(pkgIconKey) ?: bitmapFromIcon(notification.smallIcon, key, "small")?.let {
+                    encodeScaledPng(it, 96).also { encoded ->
+                        if (encoded != null) smallIconCache.put(pkgIconKey, encoded)
+                    }
+                }
+            }
 
             try {
                 onNotificationReceivedCPP(
@@ -465,16 +487,18 @@ class NotificationListener : NotificationListenerService() {
             return substituteName
         }
 
-        return try {
-            val applicationInfo = packageManager.getApplicationInfo(packageName, 0)
-            val label = packageManager.getApplicationLabel(applicationInfo)?.toString()?.trim().orEmpty()
-            if (label.isNotEmpty() && label != packageName) {
-                label
-            } else {
-                humanizePackageName(packageName)
+        return appNameCache.computeIfAbsent(packageName) { pkg ->
+            try {
+                val applicationInfo = packageManager.getApplicationInfo(pkg, 0)
+                val label = packageManager.getApplicationLabel(applicationInfo)?.toString()?.trim().orEmpty()
+                if (label.isNotEmpty() && label != pkg) {
+                    label
+                } else {
+                    humanizePackageName(pkg)
+                }
+            } catch (_: Exception) {
+                humanizePackageName(pkg)
             }
-        } catch (e: Exception) {
-            humanizePackageName(packageName)
         }
     }
 
@@ -644,9 +668,61 @@ class NotificationListener : NotificationListenerService() {
         }
     }
 
-    private fun bitmapToByteArray(bitmap: Bitmap): ByteArray {
-        val stream = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-        return stream.toByteArray()
+    private fun encodeScaledJpeg(bitmap: Bitmap, maxDim: Int, quality: Int, recycleInput: Boolean): ByteArray? {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return null
+
+        val targetBitmap = if (w > maxDim || h > maxDim) {
+            val scale = maxDim.toFloat() / maxOf(w, h).toFloat()
+            val newW = maxOf(1, (w * scale).toInt())
+            val newH = maxOf(1, (h * scale).toInt())
+            bitmap.scale(newW, newH)
+        } else {
+            bitmap
+        }
+
+        return try {
+            val stream = ByteArrayOutputStream()
+            if (targetBitmap.compress(Bitmap.CompressFormat.JPEG, quality, stream) && stream.size() > 0) {
+                stream.toByteArray()
+            } else {
+                null
+            }
+        } finally {
+            if (targetBitmap !== bitmap && !targetBitmap.isRecycled) {
+                targetBitmap.recycle()
+            } else if (recycleInput && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    private fun encodeScaledPng(bitmap: Bitmap, maxDim: Int): ByteArray? {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return null
+
+        val targetBitmap = if (w > maxDim || h > maxDim) {
+            val scale = maxDim.toFloat() / maxOf(w, h).toFloat()
+            val newW = maxOf(1, (w * scale).toInt())
+            val newH = maxOf(1, (h * scale).toInt())
+            bitmap.scale(newW, newH)
+        } else {
+            bitmap
+        }
+
+        return try {
+            val stream = ByteArrayOutputStream()
+            if (targetBitmap.compress(Bitmap.CompressFormat.PNG, 100, stream) && stream.size() > 0) {
+                stream.toByteArray()
+            } else {
+                null
+            }
+        } finally {
+            if (targetBitmap !== bitmap && !targetBitmap.isRecycled) {
+                targetBitmap.recycle()
+            }
+        }
     }
 }

@@ -260,17 +260,6 @@ void SmsBridgeModule::OnInitialize() {}
 asio::awaitable<void> SmsBridgeModule::OnEnable() {
     ConnectionManager::Send(PC_PackageType::SMS_BRIDGE_MODULE_ENABLE);
     ConnectionManager::Send(PC_PackageType::SMS_BRIDGE_MODULE_STATE_CHANGED, true);
-
-    asio::steady_timer timer(m_context.get_executor());
-    while (!ShouldAbortEnable()) {
-        if (ShouldAbortEnable()) {
-            co_return;
-        }
-
-        timer.expires_after(std::chrono::milliseconds(FUTURES_WAIT_DELAY));
-        co_await timer.async_wait();
-    }
-
     co_return;
 }
 

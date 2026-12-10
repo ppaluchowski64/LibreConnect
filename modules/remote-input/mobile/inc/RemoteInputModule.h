@@ -40,6 +40,11 @@ protected:
 
 private:
     MediaRemote m_remote{};
+    std::atomic<uint64_t> m_pollGeneration{0};
+    std::atomic<bool> m_remoteMediaPlaying{false};
+    std::mutex m_cachedCoverMutex;
+    std::string m_cachedTrackKey;
+    std::vector<uint8_t> m_cachedCoverBytes;
 };
 
 #endif // REMOTEINPUTMODULE_H

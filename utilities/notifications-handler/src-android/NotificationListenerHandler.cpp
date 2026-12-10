@@ -86,6 +86,16 @@ extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_NotificationListe
         return;
     }
 
+    // Do not allocate and pin image blobs in RAM while NotificationSyncModule is inactive/disconnected
+    std::function<void(const std::string&)> callbackCopy;
+    {
+        std::lock_guard lock(g_notificationCallbackMutex);
+        callbackCopy = g_notificationCallback;
+    }
+    if (!callbackCopy) {
+        return;
+    }
+
     NotificationData notificationData{};
     GetString(env, key, notificationData.key);
     GetString(env, appName, notificationData.appName);
@@ -99,8 +109,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_NotificationListe
     if (imageBytes != nullptr) {
         GetByteArray(env, imageBytes, notificationData.mainImage);
     }
-
-    Debug::Log("captured notification {}", notificationData.key);
 
     notificationData.timestamp = timestamp;
     notificationData.dismissable = dismissable == JNI_TRUE;
@@ -119,16 +127,15 @@ extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_NotificationListe
         }
 
         if (!existed) {
+            constexpr size_t kMaxStoredNotifications = 100;
+            if (g_notificationDatas.size() >= kMaxStoredNotifications) {
+                g_notificationDatas.erase(g_notificationDatas.begin());
+            }
             g_notificationDatas.push_back(std::move(notificationData));
         }
     }
 
-    {
-        std::lock_guard lock(g_notificationCallbackMutex);
-        if (g_notificationCallback) {
-            g_notificationCallback(keyC);
-        }
-    }
+    callbackCopy(keyC);
 }
 
 void ClearNotificationDatas() {

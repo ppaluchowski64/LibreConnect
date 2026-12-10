@@ -57,6 +57,7 @@ class MainService : Service() {
     external fun nativeRemovePairedDevice(deviceId: String)
     external fun nativeStopFindMyPhoneAlert()
     external fun nativeSyncPermissionSnapshot()
+    external fun nativeOnBatteryLevelChanged(levelPercent: Int)
 
     private val backendStarted = AtomicBoolean(false)
     private val storageConfigured = AtomicBoolean(false)
@@ -86,6 +87,24 @@ class MainService : Service() {
         }
     }
 
+    private val batteryReceiver = object : BroadcastReceiver() {
+        private var lastPct: Int = -1
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_BATTERY_CHANGED) return
+            val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+            if (level >= 0 && scale > 0) {
+                val pct = (level * 100) / scale
+                if (pct != lastPct) {
+                    lastPct = pct
+                    if (nativeLoaded) {
+                        nativeOnBatteryLevelChanged(pct)
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         Log.d(TAG, "onCreate: start")
         super.onCreate()
@@ -98,6 +117,11 @@ class MainService : Service() {
             registerReceiver(moduleActionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(moduleActionReceiver, filter)
+        }
+        val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        val stickyBattery = registerReceiver(batteryReceiver, batteryFilter)
+        if (stickyBattery != null) {
+            batteryReceiver.onReceive(this, stickyBattery)
         }
         Log.d(TAG, "onCreate: calling startAsForeground")
         startAsForeground()
@@ -323,6 +347,10 @@ class MainService : Service() {
             unregisterReceiver(moduleActionReceiver)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to unregister moduleActionReceiver", e)
+        }
+        try {
+            unregisterReceiver(batteryReceiver)
+        } catch (_: Exception) {
         }
         notificationManager?.cancel(NOTIFICATION_ID_CAMERA)
         notificationManager?.cancel(NOTIFICATION_ID_MICROPHONE)

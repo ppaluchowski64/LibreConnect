@@ -144,9 +144,14 @@ void NotificationSyncModule::ProcessNotificationPacket(const NotificationPacket&
         notificationRecord.dismissable = packet.dismissable;
         notificationRecord.buttons = packet.buttons;
 
+        auto detectImgExt = [](const std::vector<uint8_t>& bytes) -> const char* {
+            return (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8) ? ".jpg" : ".png";
+        };
+
         if (!packet.iconImage.empty()) {
             static thread_local boost::uuids::random_generator generator;
-            notificationRecord.iconPath = std::filesystem::temp_directory_path() / (boost::uuids::to_string(generator()) + ".png");
+            notificationRecord.iconPath = std::filesystem::temp_directory_path() /
+                (boost::uuids::to_string(generator()) + detectImgExt(packet.iconImage));
             std::ofstream stream(notificationRecord.iconPath.value(), std::ios::binary);
 
             if (!stream) {
@@ -155,7 +160,7 @@ void NotificationSyncModule::ProcessNotificationPacket(const NotificationPacket&
                 return;
             }
 
-            stream.write(reinterpret_cast<const char*>(packet.iconImage.data()), packet.iconImage.size());
+            stream.write(reinterpret_cast<const char*>(packet.iconImage.data()), static_cast<std::streamsize>(packet.iconImage.size()));
 
         } else {
             notificationRecord.iconPath = std::nullopt;
@@ -163,7 +168,8 @@ void NotificationSyncModule::ProcessNotificationPacket(const NotificationPacket&
 
         if (!packet.mainImage.empty()) {
             static thread_local boost::uuids::random_generator generator;
-            notificationRecord.mainImagePath = std::filesystem::temp_directory_path() / (boost::uuids::to_string(generator()) + ".png");
+            notificationRecord.mainImagePath = std::filesystem::temp_directory_path() /
+                (boost::uuids::to_string(generator()) + detectImgExt(packet.mainImage));
             std::ofstream stream(notificationRecord.mainImagePath.value(), std::ios::binary);
 
             if (!stream) {
@@ -172,7 +178,7 @@ void NotificationSyncModule::ProcessNotificationPacket(const NotificationPacket&
                 return;
             }
 
-            stream.write(reinterpret_cast<const char*>(packet.mainImage.data()), packet.mainImage.size());
+            stream.write(reinterpret_cast<const char*>(packet.mainImage.data()), static_cast<std::streamsize>(packet.mainImage.size()));
 
         } else {
             notificationRecord.mainImagePath = std::nullopt;

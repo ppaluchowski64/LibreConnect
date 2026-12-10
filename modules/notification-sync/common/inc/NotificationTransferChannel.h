@@ -33,7 +33,8 @@ public:
     asio::awaitable<std::optional<NotificationPacket>> Receive();
 
 private:
-    asio::awaitable<void> WaitForIoSlot(std::atomic<bool>& flag) const;
+    asio::awaitable<void> WaitForIoSlot(std::atomic<bool>& flag, AwaitableFlag& releasedFlag) const;
+    void ShrinkBufferIfOversized();
 
     IOContext& m_context;
     std::unique_ptr<SSLSocket> m_socket;
@@ -43,6 +44,8 @@ private:
     std::atomic<ConnectionState> m_connectionState{ConnectionState::DISCONNECTED};
     std::atomic<bool> m_readInProgress{false};
     std::atomic<bool> m_writeInProgress{false};
+    mutable AwaitableFlag m_readSlotReleasedFlag;
+    mutable AwaitableFlag m_writeSlotReleasedFlag;
     std::mutex m_acceptorMutex;
     std::shared_ptr<TCPAcceptor> m_acceptor;
 };

@@ -1,80 +1,52 @@
 #include "VirtualInputDevice.h"
 
-#include <DebugLog.h>
-#include <ThreadPool.h>
-
 #include <ApplicationServices/ApplicationServices.h>
 
-#include <asio.hpp>
-#include <concurrentqueue.h>
-
-#include <chrono>
-#include <system_error>
-
-VirtualInputDevice::VirtualInputDevice(const char* /*deviceName*/) :
-    m_eventFlag(ThreadPool::GetContext().get_executor()),
-    m_isRunning(true) {
-
+VirtualInputDevice::VirtualInputDevice(const char* /*deviceName*/) {
     m_source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-
-    if (m_source)
+    if (m_source) {
         CGEventSourceSetLocalEventsSuppressionInterval(m_source, 0.0);
-
-    asio::co_spawn(ThreadPool::GetContext(), CoProcessEvents(), asio::detached);
+    }
 }
 
 VirtualInputDevice::~VirtualInputDevice() {
-    m_isRunning.store(false);
-    m_eventFlag.Signal();
-
+    std::lock_guard<std::mutex> lock(m_sourceMutex);
     if (m_source) {
         CFRelease(m_source);
         m_source = nullptr;
     }
 }
 
-void VirtualInputDevice::EmitNativeKeyPress(int nativeKeyCode) {
-    m_eventQueue.enqueue({nativeKeyCode, true});
-    m_eventFlag.Signal();
+void VirtualInputDevice::EmitNativeKeyPress(const int nativeKeyCode) {
+    std::lock_guard<std::mutex> lock(m_sourceMutex);
+    if (!m_source) {
+        return;
+    }
+
+    CGEventRef event = CGEventCreateKeyboardEvent(
+        m_source,
+        static_cast<CGKeyCode>(nativeKeyCode),
+        true
+    );
+    if (event) {
+        CGEventPost(kCGHIDEventTap, event);
+        CFRelease(event);
+    }
 }
 
-void VirtualInputDevice::EmitNativeKeyRelease(int nativeKeyCode) {
-    m_eventQueue.enqueue({nativeKeyCode, false});
-    m_eventFlag.Signal();
-}
+void VirtualInputDevice::EmitNativeKeyRelease(const int nativeKeyCode) {
+    std::lock_guard<std::mutex> lock(m_sourceMutex);
+    if (!m_source) {
+        return;
+    }
 
-asio::awaitable<void> VirtualInputDevice::CoProcessEvents() {
-    try {
-        moodycamel::ConsumerToken consumerToken(m_eventQueue);
-        asio::steady_timer timer(ThreadPool::GetContext().get_executor());
-
-        while (m_isRunning.load()) {
-            co_await m_eventFlag.Wait();
-
-            KeyEvent ev{};
-            while (m_isRunning.load() && m_eventQueue.try_dequeue(consumerToken, ev)) {
-                if (!m_source) continue;
-
-                CGEventRef event = CGEventCreateKeyboardEvent(
-                    m_source,
-                    static_cast<CGKeyCode>(ev.keyCode),
-                    ev.isPress
-                );
-
-                if (event) {
-                    CGEventPost(kCGHIDEventTap, event);
-                    CFRelease(event);
-                }
-
-                timer.expires_after(std::chrono::milliseconds(5));
-                co_await timer.async_wait(asio::use_awaitable);
-            }
-        }
-    } catch (const std::system_error& error) {
-        if (error.code() != asio::error::operation_aborted) {
-            Debug::LogError("VirtualInputDevice::CoProcessEvents Asio error: {} (code: {})", error.what(), error.code().value());
-        }
-    } catch (const std::exception& e) {
-        Debug::LogError("VirtualInputDevice::CoProcessEvents exception: {}", e.what());
+    CGEventRef event = CGEventCreateKeyboardEvent(
+        m_source,
+        static_cast<CGKeyCode>(nativeKeyCode),
+        false
+    );
+    if (event) {
+        CGEventPost(kCGHIDEventTap, event);
+        CFRelease(event);
     }
 }

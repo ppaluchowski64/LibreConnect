@@ -19,6 +19,7 @@ namespace {
 std::mutex g_actionsMutex;
 std::unordered_map<int64_t, std::vector<std::function<void()>>> g_actionsByNotificationId;
 std::atomic<int64_t> g_nextNotificationId{1};
+std::atomic<bool> g_permissionAuthorized{false};
 std::once_flag g_delegateOnce;
 id<UNUserNotificationCenterDelegate> g_delegate = nil;
 
@@ -266,10 +267,12 @@ bool NotificationEmitter::RequestPermission() {
 
     const UNAuthorizationStatus currentStatus = FetchAuthorizationStatus();
     if (IsAuthorizedStatus(currentStatus)) {
+        g_permissionAuthorized.store(true, std::memory_order_release);
         return true;
     }
 
     if (currentStatus == UNAuthorizationStatusDenied) {
+        g_permissionAuthorized.store(false, std::memory_order_release);
         return false;
     }
 
@@ -326,7 +329,9 @@ bool NotificationEmitter::RequestPermission() {
         NSLog(@"LibreConnect NotificationEmitter: requestAuthorization failed: %@", requestError);
     }
 
-    return granted || IsAuthorizedStatus(FetchAuthorizationStatus());
+    const bool ok = granted || IsAuthorizedStatus(FetchAuthorizationStatus());
+    g_permissionAuthorized.store(ok, std::memory_order_release);
+    return ok;
 }
 
 bool NotificationEmitter::IsPermissionGranted() {
@@ -335,7 +340,9 @@ bool NotificationEmitter::IsPermissionGranted() {
     }
 
     EnsureMacNotificationSetup();
-    return IsAuthorizedStatus(FetchAuthorizationStatus());
+    const bool ok = IsAuthorizedStatus(FetchAuthorizationStatus());
+    g_permissionAuthorized.store(ok, std::memory_order_release);
+    return ok;
 }
 
 int64_t NotificationEmitter::Emit(
@@ -359,7 +366,8 @@ int64_t NotificationEmitter::Emit(
     }
 
     EnsureMacNotificationSetup();
-    if (!RequestPermission()) {
+    // Avoid blocking XPC semaphore wait on every Emit() once permission has been verified
+    if (!g_permissionAuthorized.load(std::memory_order_acquire) && !RequestPermission()) {
         return -1;
     }
 
@@ -409,9 +417,25 @@ int64_t NotificationEmitter::Emit(
 
         UNUserNotificationCenter* center = [UNUserNotificationCenter currentNotificationCenter];
         [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory*>* existingCategories) {
-            NSMutableSet<UNNotificationCategory*>* categories = existingCategories
-                ? [existingCategories mutableCopy]
-                : [NSMutableSet set];
+            NSMutableSet<UNNotificationCategory*>* categories = [NSMutableSet set];
+            NSMutableArray<UNNotificationCategory*>* ownCategories = [NSMutableArray array];
+            for (UNNotificationCategory* existing in existingCategories) {
+                if ([existing.identifier hasPrefix:@"LibreConnect_category_"]) {
+                    [ownCategories addObject:existing];
+                } else {
+                    [categories addObject:existing];
+                }
+            }
+            // Cap retained LibreConnect categories to prevent unbounded NotificationCenter growth
+            if ([ownCategories count] >= 16) {
+                [ownCategories sortUsingComparator:^NSComparisonResult(UNNotificationCategory* a, UNNotificationCategory* b) {
+                    return [a.identifier compare:b.identifier options:NSNumericSearch];
+                }];
+                NSRange keepRange = NSMakeRange([ownCategories count] - 15, 15);
+                [categories addObjectsFromArray:[ownCategories subarrayWithRange:keepRange]];
+            } else {
+                [categories addObjectsFromArray:ownCategories];
+            }
             [categories addObject:category];
             [center setNotificationCategories:categories];
         }];

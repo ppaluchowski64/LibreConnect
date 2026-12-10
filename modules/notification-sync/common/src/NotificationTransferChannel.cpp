@@ -2,21 +2,31 @@
 #include <Package.h>
 
 static constexpr size_t MAX_NOTIFICATION_PACKET_SIZE = 32 * 1024 * 1024;
-static constexpr size_t IO_WAIT_DELAY_MS = 5;
+static constexpr size_t NORMAL_BUFFER_SIZE = 1024 * 128;
+static constexpr size_t SHRINK_THRESHOLD_BYTES = 1024 * 256;
 
-NotificationTransferChannel::NotificationTransferChannel(const std::shared_ptr<SSLContext_>& sslContext, IOContext& context) : m_context(context), m_socket(nullptr), m_sslContext(sslContext), m_buffer(1024 * 128) {}
+NotificationTransferChannel::NotificationTransferChannel(const std::shared_ptr<SSLContext_>& sslContext, IOContext& context)
+    : m_context(context)
+    , m_socket(nullptr)
+    , m_sslContext(sslContext)
+    , m_readSlotReleasedFlag(context.get_executor())
+    , m_writeSlotReleasedFlag(context.get_executor()) {}
 
-asio::awaitable<void> NotificationTransferChannel::WaitForIoSlot(std::atomic<bool>& flag) const {
-    asio::steady_timer timer(m_context.get_executor());
+void NotificationTransferChannel::ShrinkBufferIfOversized() {
+    if (m_buffer.capacity() > SHRINK_THRESHOLD_BYTES) {
+        std::vector<uint8_t> fresh;
+        fresh.reserve(NORMAL_BUFFER_SIZE);
+        m_buffer.swap(fresh);
+    }
+}
 
+asio::awaitable<void> NotificationTransferChannel::WaitForIoSlot(std::atomic<bool>& flag, AwaitableFlag& releasedFlag) const {
     while (m_connectionState.load() == ConnectionState::CONNECTED) {
         bool expected = false;
         if (flag.compare_exchange_weak(expected, true, std::memory_order_acq_rel)) {
             co_return;
         }
-
-        timer.expires_after(std::chrono::milliseconds(IO_WAIT_DELAY_MS));
-        co_await timer.async_wait(asio::use_awaitable);
+        co_await releasedFlag.WaitFor(std::chrono::milliseconds(250));
     }
 }
 
@@ -38,8 +48,8 @@ asio::awaitable<void> NotificationTransferChannel::Connect(TCPEndpoint endpoint)
         co_await CleanupConnection();
         auto socket = std::make_unique<SSLSocket>(m_context, *m_sslContext);
 
-        Debug::Log("Notification transfer channel socket created, starting TLS connect");
         co_await asio::async_connect(socket->lowest_layer(), std::initializer_list<TCPEndpoint>{endpoint}, asio::use_awaitable);
+        ConfigureLowLatencyTcpSocket(socket->lowest_layer());
         co_await socket->async_handshake(SSLStreamBase::client, asio::use_awaitable);
 
         if (m_connectionState.load() != ConnectionState::CONNECTING) {
@@ -48,7 +58,6 @@ asio::awaitable<void> NotificationTransferChannel::Connect(TCPEndpoint endpoint)
         }
 
         m_socket = std::move(socket);
-        Debug::Log("Accepted TLS connection to {}:{}", m_socket->lowest_layer().remote_endpoint().address().to_string(), m_socket->lowest_layer().remote_endpoint().port());
         m_connectionState.store(ConnectionState::CONNECTED);
         Debug::Log("Notification transfer channel connected");
 
@@ -63,8 +72,6 @@ asio::awaitable<void> NotificationTransferChannel::Seek(AwaitableFlag& flag, uin
 
     try {
         m_connectionState.store(ConnectionState::CONNECTING);
-        Debug::Log("Notification transfer channel opening listener");
-
         co_await CleanupConnection();
         auto socket = std::make_unique<SSLSocket>(m_context, *m_sslContext);
         const std::shared_ptr<TCPAcceptor> acceptor = std::make_shared<TCPAcceptor>(m_context);
@@ -84,8 +91,8 @@ asio::awaitable<void> NotificationTransferChannel::Seek(AwaitableFlag& flag, uin
         flag.Signal();
         Debug::Log("Notification transfer channel listening on port {}", port);
 
-        Debug::Log("Notification transfer channel waiting for incoming connection");
         co_await acceptor->async_accept(socket->lowest_layer(), asio::use_awaitable);
+        ConfigureLowLatencyTcpSocket(socket->lowest_layer());
         co_await socket->async_handshake(SSLStreamBase::server, asio::use_awaitable);
 
         {
@@ -101,7 +108,6 @@ asio::awaitable<void> NotificationTransferChannel::Seek(AwaitableFlag& flag, uin
         }
 
         m_socket = std::move(socket);
-        Debug::Log("Accepted TLS connection to {}:{}", m_socket->lowest_layer().remote_endpoint().address().to_string(), m_socket->lowest_layer().remote_endpoint().port());
         m_connectionState.store(ConnectionState::CONNECTED);
         Debug::Log("Notification transfer channel connected");
 
@@ -120,8 +126,9 @@ asio::awaitable<void> NotificationTransferChannel::Disconnect() {
         co_return;
     }
 
-    Debug::Log("Notification transfer channel disconnect requested");
     m_connectionState.store(ConnectionState::DISCONNECTING);
+    m_readSlotReleasedFlag.Signal();
+    m_writeSlotReleasedFlag.Signal();
 
     std::shared_ptr<TCPAcceptor> acceptor;
     {
@@ -132,75 +139,66 @@ asio::awaitable<void> NotificationTransferChannel::Disconnect() {
     if (acceptor) {
         std::error_code ec;
         acceptor->cancel(ec);
-        if (ec && ec != asio::error::not_connected && ec != asio::error::bad_descriptor) {
-            HandleAsioError(ec);
-        }
-
         ec.clear();
         acceptor->close(ec);
-        if (ec && ec != asio::error::not_connected && ec != asio::error::bad_descriptor) {
-            HandleAsioError(ec);
-        }
     }
 
     co_await CleanupConnection();
     m_connectionState.store(ConnectionState::DISCONNECTED);
+    m_readSlotReleasedFlag.Signal();
+    m_writeSlotReleasedFlag.Signal();
     Debug::Log("Notification transfer channel disconnected");
 }
 
 asio::awaitable<void> NotificationTransferChannel::CleanupConnection() {
     const std::shared_ptr<NotificationTransferChannel> self = shared_from_this();
-    Debug::Log("Notification transfer channel cleaning up socket");
     co_await CleanupSSLSocket(m_socket.get());
     m_socket.reset();
+    m_buffer.clear();
+    m_buffer.shrink_to_fit();
 }
 
 asio::awaitable<bool> NotificationTransferChannel::Send(const NotificationPacket& data) {
     const std::shared_ptr<NotificationTransferChannel> self = shared_from_this();
+    bool slotAcquired = false;
     try {
         if (!m_socket || m_connectionState.load() != ConnectionState::CONNECTED) {
             Debug::LogWarning("Notification transfer channel send requested while disconnected");
             co_return false;
         }
 
-        co_await WaitForIoSlot(m_writeInProgress);
+        co_await WaitForIoSlot(m_writeInProgress, m_writeSlotReleasedFlag);
         if (m_connectionState.load() != ConnectionState::CONNECTED) {
             m_writeInProgress.store(false, std::memory_order_release);
+            m_writeSlotReleasedFlag.Signal();
             co_return false;
         }
+        slotAcquired = true;
 
-        const size_t size = data.GetSerializedSize();
-
-        if (m_buffer.size() < size) {
-            m_buffer.resize(size);
+        // Single contiguous [size_t length][payload] write halves TLS records
+        const size_t payloadSize = data.GetSerializedSize();
+        const size_t totalSize = sizeof(size_t) + payloadSize;
+        if (m_buffer.size() < totalSize) {
+            m_buffer.resize(totalSize);
         }
 
-        {
-            size_t offset = 0;
-            data.Serialize(m_buffer, offset);
-        }
+        size_t offset = 0;
+        SerializeObject(payloadSize, m_buffer, offset);
+        data.Serialize(m_buffer, offset);
 
-        Debug::Log("Notification transfer channel sending packet (payload bytes: {}, buffer size: {})", size, m_buffer.size());
+        const asio::const_buffer buffer(m_buffer.data(), totalSize);
+        co_await asio::async_write(*m_socket, buffer, asio::use_awaitable);
 
-        {
-            std::vector<uint8_t> headerBuffer(sizeof(size_t));
-            size_t offset = 0;
-            SerializeObject(size, headerBuffer, offset);
-
-            const asio::const_buffer buffer(headerBuffer.data(), headerBuffer.size());
-            co_await asio::async_write(*m_socket, buffer, asio::use_awaitable);
-        }
-
-        {
-            const asio::const_buffer buffer(m_buffer.data(), size);
-            co_await asio::async_write(*m_socket, buffer, asio::use_awaitable);
-        }
-        Debug::Log("Notification transfer channel sent packet (payload bytes: {})", size);
+        ShrinkBufferIfOversized();
         m_writeInProgress.store(false, std::memory_order_release);
+        m_writeSlotReleasedFlag.Signal();
 
     } catch (const std::exception& error) {
         Debug::LogError("Notification transfer channel send failed: {}", error.what());
-        m_writeInProgress.store(false, std::memory_order_release);
+        if (slotAcquired) {
+            m_writeInProgress.store(false, std::memory_order_release);
+            m_writeSlotReleasedFlag.Signal();
+        }
         asio::co_spawn(m_context, Disconnect(), asio::detached);
         co_return false;
     }
@@ -211,6 +209,7 @@ asio::awaitable<bool> NotificationTransferChannel::Send(const NotificationPacket
 asio::awaitable<std::optional<NotificationPacket>> NotificationTransferChannel::Receive() {
     const std::shared_ptr<NotificationTransferChannel> self = shared_from_this();
     NotificationPacket data;
+    bool slotAcquired = false;
 
     try {
         if (!m_socket || m_connectionState.load() != ConnectionState::CONNECTED) {
@@ -218,18 +217,19 @@ asio::awaitable<std::optional<NotificationPacket>> NotificationTransferChannel::
             co_return std::nullopt;
         }
 
-        co_await WaitForIoSlot(m_readInProgress);
+        co_await WaitForIoSlot(m_readInProgress, m_readSlotReleasedFlag);
         if (m_connectionState.load() != ConnectionState::CONNECTED) {
             m_readInProgress.store(false, std::memory_order_release);
+            m_readSlotReleasedFlag.Signal();
             co_return std::nullopt;
         }
+        slotAcquired = true;
 
         size_t payloadSize = 0;
         std::vector<uint8_t> headerBuffer(sizeof(size_t));
 
         {
             const asio::mutable_buffer buffer(headerBuffer.data(), headerBuffer.size());
-            Debug::Log("Notification transfer channel awaiting packet header");
             co_await asio::async_read(*m_socket, buffer, asio::use_awaitable);
         }
 
@@ -239,6 +239,7 @@ asio::awaitable<std::optional<NotificationPacket>> NotificationTransferChannel::
         if (payloadSize > MAX_NOTIFICATION_PACKET_SIZE) {
             Debug::LogError("Notification packet too large: {} bytes", payloadSize);
             m_readInProgress.store(false, std::memory_order_release);
+            m_readSlotReleasedFlag.Signal();
             asio::co_spawn(m_context, Disconnect(), asio::detached);
             co_return std::nullopt;
         }
@@ -247,20 +248,23 @@ asio::awaitable<std::optional<NotificationPacket>> NotificationTransferChannel::
             m_buffer.resize(payloadSize);
         }
 
-        {
+        if (payloadSize > 0) {
             const asio::mutable_buffer buffer(m_buffer.data(), payloadSize);
-            Debug::Log("Notification transfer channel awaiting packet payload");
             co_await asio::async_read(*m_socket, buffer, asio::use_awaitable);
         }
 
         offset = 0;
         data.Deserialize(m_buffer, offset);
-        Debug::Log("Notification transfer channel received packet");
+        ShrinkBufferIfOversized();
         m_readInProgress.store(false, std::memory_order_release);
+        m_readSlotReleasedFlag.Signal();
 
     } catch (const std::exception& error) {
         Debug::LogError("Notification transfer channel receive failed: {}", error.what());
-        m_readInProgress.store(false, std::memory_order_release);
+        if (slotAcquired) {
+            m_readInProgress.store(false, std::memory_order_release);
+            m_readSlotReleasedFlag.Signal();
+        }
         asio::co_spawn(m_context, Disconnect(), asio::detached);
         co_return std::nullopt;
     }
