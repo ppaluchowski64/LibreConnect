@@ -279,6 +279,7 @@ if (ANDROID OR IOS)
     BuildApplicationModule(clipboard-sync-module modules/clipboard-sync/common modules/clipboard-sync/mobile
             common-module
             clipboard
+            xxHash::xxhash
     )
 
     BuildApplicationModule(remote-input-module modules/remote-input/common modules/remote-input/mobile
@@ -329,6 +330,7 @@ elseif (WIN32 OR (APPLE AND NOT IOS) OR (UNIX AND NOT APPLE))
     BuildApplicationModule(clipboard-sync-module modules/clipboard-sync/common modules/clipboard-sync/desktop
             common-module
             clipboard
+            xxHash::xxhash
     )
 
     BuildApplicationModule(remote-input-module modules/remote-input/common modules/remote-input/desktop

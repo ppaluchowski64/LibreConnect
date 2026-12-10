@@ -1,5 +1,6 @@
 #include <ClipboardSyncModule.h>
 #include <TextClipboard.h>
+#include <xxhash.h>
 
 #include <algorithm>
 #include <chrono>
@@ -12,18 +13,35 @@ constexpr size_t MAX_CLIPBOARD_BYTES = 16 * 1024 * 1024; // 16 MB safety bound
 }
 
 ClipboardSyncModule::TextFingerprint ClipboardSyncModule::FingerprintNormalized(const std::string_view text) {
-    // FNV-1a 64-bit hash ignoring '\r' so we never pin multi-megabyte clipboard strings permanently in RAM
-    uint64_t h = 14695981039346656037ULL;
-    size_t len = 0;
-    for (const char ch : text) {
-        if (ch == '\r') {
-            continue;
-        }
-        h ^= static_cast<unsigned char>(ch);
-        h *= 1099511628211ULL;
-        ++len;
+    // SIMD XXH3_64bits hash ignoring '\r' so we never pin multi-megabyte clipboard strings permanently in RAM
+    if (text.find('\r') == std::string_view::npos) {
+        return TextFingerprint{
+            static_cast<uint64_t>(XXH3_64bits(text.data(), text.size())),
+            text.size(),
+            true
+        };
     }
-    return TextFingerprint{h, len, true};
+
+    std::unique_ptr<XXH3_state_t, decltype(&XXH3_freeState)> state(XXH3_createState(), XXH3_freeState);
+    if (!state) {
+        return TextFingerprint{static_cast<uint64_t>(XXH3_64bits(text.data(), text.size())), text.size(), true};
+    }
+    XXH3_64bits_reset(state.get());
+    size_t len = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t cr = text.find('\r', pos);
+        const size_t end = (cr == std::string_view::npos) ? text.size() : cr;
+        if (end > pos) {
+            XXH3_64bits_update(state.get(), text.data() + pos, end - pos);
+            len += (end - pos);
+        }
+        if (cr == std::string_view::npos) {
+            break;
+        }
+        pos = cr + 1;
+    }
+    return TextFingerprint{static_cast<uint64_t>(XXH3_64bits_digest(state.get())), len, true};
 }
 
 void ClipboardSyncModule::SendClipboardText(std::string text) const {

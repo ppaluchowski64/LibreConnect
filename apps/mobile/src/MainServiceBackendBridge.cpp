@@ -35,6 +35,7 @@
 #include <InputTypes.h>
 #include <NotificationBridge.h>
 #include <Qt>
+#include <xxhash.h>
 
 std::mutex g_backendMutex;
 enum class BackendState {
@@ -571,11 +572,7 @@ void PublishBackendEvent(const QEvent& event)
 
             const auto& coverBytes = mediaEvent.GetCoverBytes();
             if (!coverBytes.empty()) {
-                uint64_t hash = 14695981039346656037ULL;
-                for (const uint8_t b : coverBytes) {
-                    hash ^= static_cast<uint64_t>(b);
-                    hash *= 1099511628211ULL;
-                }
+                const uint64_t hash = static_cast<uint64_t>(XXH3_64bits(coverBytes.data(), coverBytes.size()));
 
                 if (hash != g_mediaCoverHash || coverBytes.size() != g_mediaCoverSize || g_mediaCoverPath.empty()) {
                     std::string storageRoot;
