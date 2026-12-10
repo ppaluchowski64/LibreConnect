@@ -175,7 +175,12 @@ void ConnectionManager::Connect(const std::string& address, const uint16_t port,
                 const bool alreadyConnected = co_await daemonClient->RequestConnectedWindow(deviceID);
                 if (alreadyConnected) {
                     Debug::Log("ConnectionManager: Window already exists for device {}, closing program", boost::uuids::to_string(deviceID));
-                    exit(0);
+                    if (QCoreApplication* app = QCoreApplication::instance()) {
+                        QMetaObject::invokeMethod(app, &QCoreApplication::quit, Qt::QueuedConnection);
+                    } else {
+                        std::_Exit(0);
+                    }
+                    co_return;
                 }
             }
         }
@@ -514,10 +519,7 @@ asio::awaitable<void> ConnectionManager::CoProcessPackages() {
                         continue;
                     }
 
-                    std::optional<RequestCallbackType> callbackOptional = m_responseHandlerMap.Get(type);
-                    std::optional<RequestAwaitableCallbackType> awaitableCallbackOptional = m_responseAwaitableHandlerMap.Get(type);
-
-                    if (callbackOptional.has_value()) {
+                    if (std::optional<RequestCallbackType> callbackOptional = m_responseHandlerMap.Get(type); callbackOptional.has_value()) {
                         asio::post(m_context, [callback = std::move(callbackOptional.value()), package = std::move(value)]() mutable {
                             try {
                                 callback(std::move(package));
@@ -532,7 +534,7 @@ asio::awaitable<void> ConnectionManager::CoProcessPackages() {
                         continue;
                     }
 
-                    if (awaitableCallbackOptional.has_value()) {
+                    if (std::optional<RequestAwaitableCallbackType> awaitableCallbackOptional = m_responseAwaitableHandlerMap.Get(type); awaitableCallbackOptional.has_value()) {
                         RequestAwaitableCallbackType awaitableCallback = std::move(awaitableCallbackOptional.value());
                         asio::co_spawn(m_context, [callback = std::move(awaitableCallback), package = std::move(value)]() mutable -> asio::awaitable<void> {
                             try {

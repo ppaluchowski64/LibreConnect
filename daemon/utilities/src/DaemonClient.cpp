@@ -100,9 +100,12 @@ DaemonClient::DaemonClient()
       m_connectedFlag(m_socket.get_executor()) {}
 
 asio::awaitable<void> DaemonClient::CoConnect() {
+    int retryDelaySec = 2;
     while (!m_destroyed.load(std::memory_order_acquire)) {
         try {
             co_await m_socket.async_connect(TCPEndpoint(asio::ip::make_address_v4("127.0.0.1"), DAEMON_SIGNAL_PORT), asio::use_awaitable);
+            ConfigureLowLatencyTcpSocket(m_socket);
+            retryDelaySec = 2;
             m_connected.store(true, std::memory_order_release);
             m_connectAttemptFinished.store(true, std::memory_order_release);
             m_connectedFlag.Signal();
@@ -118,7 +121,8 @@ asio::awaitable<void> DaemonClient::CoConnect() {
         std::error_code error;
         m_socket.close(error);
         if (!m_destroyed.load(std::memory_order_acquire)) {
-            m_retryTimer.expires_after(std::chrono::seconds(2));
+            m_retryTimer.expires_after(std::chrono::seconds(retryDelaySec));
+            retryDelaySec = std::min(retryDelaySec * 2, 30);
             co_await m_retryTimer.async_wait(asio::redirect_error(asio::use_awaitable, error));
         }
     }
@@ -154,7 +158,9 @@ asio::awaitable<void> DaemonClient::CoReceive() {
             }
 
             const auto package = std::make_unique<Package<DaemonPackage>>(header);
-            co_await asio::async_read(m_socket, asio::buffer(package->GetRawBody(), header.size), asio::use_awaitable);
+            if (header.size > 0) {
+                co_await asio::async_read(m_socket, asio::buffer(package->GetRawBody(), header.size), asio::use_awaitable);
+            }
 
             const DaemonPackage type = static_cast<DaemonPackage>(header.type);
             if (type == DaemonPackage::REQUEST_CONNECTED_WINDOW_RESPONSE) {

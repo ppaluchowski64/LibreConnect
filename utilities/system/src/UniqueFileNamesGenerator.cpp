@@ -1,30 +1,52 @@
 #include <UniqueFileNamesGenerator.h>
 
+#include <atomic>
+#include <charconv>
+
 std::filesystem::path UniqueFileNamesGenerator::s_path{};
 std::fstream          UniqueFileNamesGenerator::s_uniqueNamesFile{};
 std::string           UniqueFileNamesGenerator::s_prefix{};
 std::string           UniqueFileNamesGenerator::s_suffix{};
 std::mutex            UniqueFileNamesGenerator::s_mutex{};
 
+namespace {
+uint64_t s_counter = 0;
+
+void PersistCounter(const std::filesystem::path& dir, const uint64_t value) {
+    std::ofstream out(dir / ".counter.conf", std::ios::out | std::ios::binary | std::ios::trunc);
+    if (out.is_open()) {
+        out << value;
+    }
+}
+}
+
 void UniqueFileNamesGenerator::SetFilePath(std::filesystem::path& path) {
     std::lock_guard lock(s_mutex);
 
     if (s_path != path) {
-        s_path = path.string();
+        s_path = path;
 
         if (s_uniqueNamesFile.is_open()) {
             s_uniqueNamesFile.close();
         }
 
-        const std::string filePath = (path / ".counter.conf").string();
+        const std::filesystem::path counterPath = path / ".counter.conf";
         std::filesystem::create_directories(s_path);
-        s_uniqueNamesFile.open(filePath, std::ios::in | std::ios::out | std::ios::binary);
 
+        uint64_t loaded = 0;
+        if (std::filesystem::exists(counterPath)) {
+            std::ifstream in(counterPath, std::ios::in | std::ios::binary);
+            std::string content;
+            if (in >> content) {
+                std::from_chars(content.data(), content.data() + content.size(), loaded);
+            }
+        } else {
+            PersistCounter(s_path, 0);
 #ifdef _WIN32
-        SetFileAttributesA(filePath.c_str(), FILE_ATTRIBUTE_HIDDEN);
+            SetFileAttributesA(counterPath.string().c_str(), FILE_ATTRIBUTE_HIDDEN);
 #endif
-
-        s_uniqueNamesFile << '0';
+        }
+        s_counter = loaded;
     }
 }
 
@@ -54,75 +76,13 @@ std::string UniqueFileNamesGenerator::GetFileSuffix() {
 }
 
 std::string UniqueFileNamesGenerator::GetUniqueName() {
-    std::lock_guard lock(s_mutex);
-
-    s_uniqueNamesFile.seekg(0, std::ios::end);
-    const std::streamsize size = s_uniqueNamesFile.tellg();
-    s_uniqueNamesFile.seekg(0);
-
-    std::string content;
-    if (size > 0) {
-        content.resize(size);
-        s_uniqueNamesFile.read(&content[0], size);
-    } else {
-        content = "0";
-    }
-
-    std::string result = (s_path / s_prefix).string() + content + s_suffix;
-
-    int i = static_cast<int>(content.size()) - 1;
-    for (; i >= 0; --i) {
-        if (content[i] < '9') {
-            content[i]++;
-            break;
-        }
-
-        content[i] = '0';
-    }
-
-    if (i == -1) {
-        content.insert(content.begin(), '1');
-    }
-
-    s_uniqueNamesFile.seekp(0);
-    s_uniqueNamesFile << content;
-    s_uniqueNamesFile.flush();
-
+    std::string result;
+    GetUniqueName(result);
     return result;
 }
 
 void UniqueFileNamesGenerator::GetUniqueName(std::string& value) {
     std::lock_guard lock(s_mutex);
-
-    s_uniqueNamesFile.seekg(0, std::ios::end);
-    const size_t size = s_uniqueNamesFile.tellg();
-    s_uniqueNamesFile.seekg(0);
-
-    std::string content;
-    if (size > 0) {
-        content.resize(size);
-        s_uniqueNamesFile.read(&content[0], size);
-    } else {
-        content = "0";
-    }
-
-    value = (s_path / s_prefix).string() + content + s_suffix;
-
-    int i = content.size() - 1;
-    for (; i >= 0; --i) {
-        if (content[i] < '9') {
-            content[i]++;
-            break;
-        }
-
-        content[i] = '0';
-    }
-
-    if (i == -1) {
-        content.insert(content.begin(), '1');
-    }
-
-    s_uniqueNamesFile.seekp(0);
-    s_uniqueNamesFile << content;
-    s_uniqueNamesFile.flush();
+    const uint64_t id = s_counter++;
+    value = (s_path / s_prefix).string() + std::to_string(id) + s_suffix;
 }

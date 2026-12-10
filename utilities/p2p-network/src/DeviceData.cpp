@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 
 #include <QStandardPaths>
 #include <QDir>
@@ -40,9 +41,18 @@ QString AndroidFilesDir()
     ).toString();
 }
 #endif
+
+std::mutex g_uuidMutex;
+bool g_uuidCached = false;
+boost::uuids::uuid g_cachedUuid{};
 }
 
 boost::uuids::uuid DeviceData::GetDeviceUUID() {
+    std::lock_guard<std::mutex> lock(g_uuidMutex);
+    if (g_uuidCached) {
+        return g_cachedUuid;
+    }
+
     std::string uuidFile = "uuid.bin";
 
 #if defined(MOBILE_DEVICE)
@@ -61,7 +71,7 @@ boost::uuids::uuid DeviceData::GetDeviceUUID() {
 
     try {
         if (!std::filesystem::exists(uuidFile)) {
-            boost::uuids::uuid uuid = boost::uuids::random_generator()();
+            const boost::uuids::uuid generated = boost::uuids::random_generator()();
 
             std::ofstream output(uuidFile, std::ios::out | std::ios::trunc);
             if (!output.is_open()) {
@@ -69,9 +79,11 @@ boost::uuids::uuid DeviceData::GetDeviceUUID() {
                 throw std::runtime_error("Failed to open " + uuidFile + " for writing");
             }
 
-            output << boost::uuids::to_string(uuid);
+            output << boost::uuids::to_string(generated);
             output.close();
-            return uuid;
+            g_cachedUuid = generated;
+            g_uuidCached = true;
+            return g_cachedUuid;
         }
 
         std::ifstream input(uuidFile, std::ios::in);
@@ -85,7 +97,9 @@ boost::uuids::uuid DeviceData::GetDeviceUUID() {
         input.close();
 
         static boost::uuids::string_generator generator;
-        return generator(uuidString);
+        g_cachedUuid = generator(uuidString);
+        g_uuidCached = true;
+        return g_cachedUuid;
 
     } catch (const std::exception& e) {
         Debug::LogError(std::string("Error in GetDeviceUUID: ") + e.what());

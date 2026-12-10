@@ -31,21 +31,14 @@ public:
     std::vector<uuid> GetConnectedDevices();
 
     template <Serializable... Args>
-    void Send(const std::shared_ptr<ClientData>& client, DaemonPackage type, Args... args) {
+    void Send(const std::shared_ptr<ClientData>& client, DaemonPackage type, const Args&... args) {
         if (!client) return;
 
         auto package = Package<DaemonPackage>::Create(type, args...);
-        PackageHeader header = package.GetHeader();
-
-        auto buffer = std::make_shared<std::vector<uint8_t>>(PackageHeader::GetSerializedSize() + header.size);
-        size_t offset = 0;
-        header.Serialize(*buffer, offset);
-        if (header.size > 0) {
-            std::memcpy(buffer->data() + offset, package.GetRawBody(), header.size);
-        }
-        asio::post(client->m_socket.get_executor(), [client, buffer]() {
+        auto buffer = std::make_shared<std::vector<uint8_t>>(package.TakeFrame());
+        asio::post(client->m_socket.get_executor(), [client, buffer = std::move(buffer)]() mutable {
             const bool writing = !client->m_writes.empty();
-            client->m_writes.push_back(buffer);
+            client->m_writes.push_back(std::move(buffer));
             if (!writing) {
                 WriteNext(client);
             }

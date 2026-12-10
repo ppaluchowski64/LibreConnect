@@ -141,20 +141,15 @@ static std::vector<IPAddress> EnumerateAllAddresses() {
         for (const IP_ADAPTER_UNICAST_ADDRESS* ua = adapter->FirstUnicastAddress; ua; ua = ua->Next) {
             if (!ua->Address.lpSockaddr) continue;
             sockaddr* sa = ua->Address.lpSockaddr;
-            char addrbuf[INET6_ADDRSTRLEN] = {0};
 
             if (sa->sa_family == AF_INET) {
-                sockaddr_in* sin = reinterpret_cast<sockaddr_in*>(sa);
-                inet_ntop(AF_INET, &sin->sin_addr, addrbuf, sizeof(addrbuf));
-                try {
-                    push_unique(result, asio::ip::make_address(std::string(addrbuf)));
-                } catch (...) { }
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(sa);
+                push_unique(result, asio::ip::address_v4(ntohl(sin->sin_addr.s_addr)));
             } else if (sa->sa_family == AF_INET6) {
-                sockaddr_in6* sin6 = reinterpret_cast<sockaddr_in6*>(sa);
-                inet_ntop(AF_INET6, &sin6->sin6_addr, addrbuf, sizeof(addrbuf));
-                try {
-                    push_unique(result, asio::ip::make_address(std::string(addrbuf)));
-                } catch (...) { }
+                const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(sa);
+                asio::ip::address_v6::bytes_type bytes{};
+                std::memcpy(bytes.data(), &sin6->sin6_addr, bytes.size());
+                push_unique(result, asio::ip::address_v6(bytes));
             }
         }
     }
@@ -173,19 +168,14 @@ static std::vector<IPAddress> EnumerateAllAddresses() {
         if (!(ifa->ifa_flags & IFF_UP)) continue;
         if (ifa->ifa_flags & IFF_LOOPBACK) continue;
 
-        char addrbuf[INET6_ADDRSTRLEN] = {0};
         if (ifa->ifa_addr->sa_family == AF_INET) {
-            sockaddr_in* sin = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
-            if (inet_ntop(AF_INET, &sin->sin_addr, addrbuf, sizeof(addrbuf))) {
-                try { push_unique(result, asio::ip::make_address(std::string(addrbuf))); }
-                catch (...) {}
-            }
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
+            push_unique(result, asio::ip::address_v4(ntohl(sin->sin_addr.s_addr)));
         } else if (ifa->ifa_addr->sa_family == AF_INET6) {
-            sockaddr_in6* sin6 = reinterpret_cast<sockaddr_in6*>(ifa->ifa_addr);
-            if (inet_ntop(AF_INET6, &sin6->sin6_addr, addrbuf, sizeof(addrbuf))) {
-                try { push_unique(result, asio::ip::make_address(std::string(addrbuf))); }
-                catch (...) {}
-            }
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(ifa->ifa_addr);
+            asio::ip::address_v6::bytes_type bytes{};
+            std::memcpy(bytes.data(), &sin6->sin6_addr, bytes.size());
+            push_unique(result, asio::ip::address_v6(bytes));
         }
     }
 

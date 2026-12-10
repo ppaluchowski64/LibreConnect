@@ -23,13 +23,32 @@
 #include <QStandardPaths>
 #include <QDir>
 #include <QLockFile>
+#include <QTimer>
 #include <map>
 #include <set>
 
 constexpr size_t SLEEP_DURATION = 10;
 
-void LoadDevicesToAutoConnect(std::vector<uuid>& devices) {
+void LoadDevicesToAutoConnectIfChanged(
+    std::vector<uuid>& devices,
+    std::filesystem::file_time_type& lastMtime,
+    bool& hasLoaded
+) {
     static boost::uuids::string_generator gen;
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time("auto-connect-list.JSON", ec);
+    if (ec) {
+        devices.clear();
+        hasLoaded = false;
+        return;
+    }
+
+    if (hasLoaded && mtime == lastMtime) {
+        return;
+    }
+
+    lastMtime = mtime;
+    hasLoaded = true;
     devices.clear();
 
     try {
@@ -98,8 +117,8 @@ int main(int argc, char *argv[]) {
 
             const Debug::Settings settings{
                 .rootPath = appDataPath.toStdString(),
-                .maxFileSize = 2 * 1024 * 1024 * 1024ULL,
-                .maxLogFilesAmount = 10,
+                .maxFileSize = 32 * 1024 * 1024ULL,
+                .maxLogFilesAmount = 5,
                 .deleteLogsAfter = 60 * 60 * 24 * 7
             };
 
@@ -126,12 +145,17 @@ int main(int argc, char *argv[]) {
     LanDeviceScanner::BeginScan(LanDeviceScanner::Options{false, false});
 
     std::vector<uuid> autoConnectDevices{};
+    std::filesystem::file_time_type autoConnectMtime{};
+    bool autoConnectLoaded = false;
     std::map<uuid, std::chrono::steady_clock::time_point> lastAttempts;
     std::set<std::string> networkAddresses;
+    for (const IPAddress& address : AddressResolver::GetAllPrivateIPv4()) {
+        networkAddresses.insert(address.to_string());
+    }
 
-    while (true) {
-        std::this_thread::sleep_for(std::chrono::seconds(SLEEP_DURATION));
-
+    QTimer pollTimer;
+    pollTimer.setInterval(static_cast<int>(SLEEP_DURATION * 1000));
+    QObject::connect(&pollTimer, &QTimer::timeout, [&]() {
         std::set<std::string> currentAddresses;
         for (const IPAddress& address : AddressResolver::GetAllPrivateIPv4()) {
             currentAddresses.insert(address.to_string());
@@ -141,9 +165,13 @@ int main(int argc, char *argv[]) {
             LanDeviceScanner::RestartScan();
         }
 
-        std::vector<DeviceInfo> devices = LanDeviceScanner::GetDiscoveredDevices();
-        std::vector<uuid> connectedDevices = daemonServer->GetConnectedDevices();
-        LoadDevicesToAutoConnect(autoConnectDevices);
+        LoadDevicesToAutoConnectIfChanged(autoConnectDevices, autoConnectMtime, autoConnectLoaded);
+        if (autoConnectDevices.empty()) {
+            return;
+        }
+
+        const std::vector<DeviceInfo> devices = LanDeviceScanner::GetDiscoveredDevices();
+        const std::vector<uuid> connectedDevices = daemonServer->GetConnectedDevices();
 
         for (const auto& device : devices) {
             if (std::ranges::find(autoConnectDevices, device.deviceID) == autoConnectDevices.end()) {
@@ -162,5 +190,8 @@ int main(int argc, char *argv[]) {
             lastAttempts[device.deviceID] = now;
             StartInstance(device.deviceAddress, device.deviceAddressPort, device.deviceID);
         }
-    }
+    });
+    pollTimer.start();
+
+    return app.exec();
 }

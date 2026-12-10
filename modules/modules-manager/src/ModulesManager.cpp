@@ -40,7 +40,7 @@ bool RequestMacAccessibilityPermission() {
 }
 #endif
 
-    constexpr size_t TRANSFER_CHANNEL_COUNT = 10;
+    constexpr size_t TRANSFER_CHANNEL_COUNT = 4;
 
 #ifdef ANDROID_DEVICE
 void SendAndroidPermissionSnapshot()
@@ -75,7 +75,7 @@ void SendAndroidPermissionSnapshot()
 
 asio::awaitable<void> SendAndroidPermissionSnapshotRetries()
 {
-    constexpr std::array delaysMs{0, 500, 1500, 3000, 6000, 10000, 20000, 40000};
+    constexpr std::array delaysMs{0, 1500};
     asio::steady_timer timer(ThreadPool::GetContext());
 
     for (const int delayMs : delaysMs) {
@@ -299,7 +299,7 @@ void ModulesManager::Initialize() {
         }
         ConnectionManager::SendEvent(event);
 
-        asio::co_spawn(ThreadPool::GetContext(), SendAndroidPermissionSnapshotRetries(), asio::detached);
+        SendAndroidPermissionSnapshot();
 
         co_return;
     });

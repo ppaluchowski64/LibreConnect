@@ -95,8 +95,11 @@ void LanDeviceScanner::BeginScan(const Options& options) {
         return;
     }
 
-    s_instance->m_discoveredDevices.clear();
-    s_instance->m_devicesLastProbe.clear();
+    {
+        std::lock_guard<std::mutex> lock(s_instance->m_mutex);
+        s_instance->m_discoveredDevices.clear();
+        s_instance->m_devicesLastProbe.clear();
+    }
     Debug::Log(
         "LanDeviceScanner::BeginScan started (transmitProbes: {}, emitEvents: {})",
         s_instance->m_options.transmitProbes,
@@ -112,15 +115,18 @@ std::vector<DeviceInfo> LanDeviceScanner::GetDiscoveredDevices() {
         Debug::Log("LanDeviceScanner::GetDiscoveredDevices created scanner instance");
     }
 
-    const size_t currentTime = GetTimeMS();
-    constexpr size_t minimalLastProbe = 2500;
+    const int64_t currentTime = GetTimeMS();
+    constexpr int64_t maxProbeAgeMs = 6000;
 
     std::lock_guard<std::mutex> lock(s_instance->m_mutex);
     const size_t previousCount = s_instance->m_discoveredDevices.size();
 
     std::erase_if(s_instance->m_discoveredDevices, [&](const DeviceInfo& deviceInfo) {
-        if (currentTime - s_instance->m_devicesLastProbe[deviceInfo.deviceID] >= minimalLastProbe) {
-            s_instance->m_devicesLastProbe.erase(deviceInfo.deviceID);
+        const auto it = s_instance->m_devicesLastProbe.find(deviceInfo.deviceID);
+        if (it == s_instance->m_devicesLastProbe.end() || (currentTime - it->second) >= maxProbeAgeMs) {
+            if (it != s_instance->m_devicesLastProbe.end()) {
+                s_instance->m_devicesLastProbe.erase(it);
+            }
             return true;
         }
 
@@ -150,61 +156,53 @@ asio::awaitable<void> LanDeviceScanner::Co_RestartScan() const {
 asio::awaitable<void> LanDeviceScanner::Co_JoinMulticastGroup() {
     try {
         co_await Co_LeaveMulticastGroup();
+        const uint64_t generation = m_scanGeneration.fetch_add(1) + 1;
         const std::vector<IPAddress> addresses = AddressResolver::GetAllPrivateIPv4();
         Debug::Log("LanDeviceScanner::Co_JoinMulticastGroup private IPv4 interfaces: {}", addresses.size());
 
         m_isScanning.store(true);
 
+        std::shared_ptr<UDPSocket> outSocket;
         if (m_options.transmitProbes) {
-            m_outSocket = std::make_unique<UDPSocket>(m_context);
-            m_outSocket->open(asio::ip::udp::v4());
-            m_outSocket->bind(asio::ip::udp::endpoint(asio::ip::address_v4::any(), 0));
-            m_outSocket->set_option(asio::ip::multicast::enable_loopback(false));
-            m_outSocket->set_option(asio::socket_base::reuse_address(true));
-            m_outSocket->set_option(asio::ip::multicast::hops(8));
+            outSocket = std::make_shared<UDPSocket>(m_context);
+            outSocket->open(asio::ip::udp::v4());
+            outSocket->bind(asio::ip::udp::endpoint(asio::ip::address_v4::any(), 0));
+            outSocket->set_option(asio::ip::multicast::enable_loopback(false));
+            outSocket->set_option(asio::socket_base::reuse_address(true));
+            outSocket->set_option(asio::ip::multicast::hops(1));
+            m_outSocket = outSocket;
         }
 
-        m_inSocket = std::make_unique<UDPSocket>(m_context);
-        m_inSocket->open(asio::ip::udp::v4());
-        m_inSocket->set_option(asio::socket_base::reuse_address(true));
-        m_inSocket->set_option(asio::ip::multicast::enable_loopback(false));
+        std::shared_ptr<UDPSocket> inSocket = std::make_shared<UDPSocket>(m_context);
+        inSocket->open(asio::ip::udp::v4());
+        inSocket->set_option(asio::socket_base::reuse_address(true));
+        inSocket->set_option(asio::ip::multicast::enable_loopback(false));
 
 #ifdef SO_REUSEPORT
         int reuse = 1;
-        if (m_outSocket != nullptr) {
-            ::setsockopt(m_outSocket->native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+        if (outSocket != nullptr) {
+            ::setsockopt(outSocket->native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
         }
-        ::setsockopt(m_inSocket->native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+        ::setsockopt(inSocket->native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
 #endif
 
-        m_inSocket->bind(UDPEndpoint(asio::ip::address_v4::any(), DEVICE_DISCOVERY_MULTICAST_PORT));
-
+        inSocket->bind(UDPEndpoint(asio::ip::address_v4::any(), DEVICE_DISCOVERY_MULTICAST_PORT));
+        m_inSocket = inSocket;
 
         for (const auto& address : addresses) {
             if (address.is_loopback()) {
-                Debug::Log("LanDeviceScanner::Co_JoinMulticastGroup skipping loopback interface: {}", address.to_string());
                 continue;
             }
 
             Debug::Log("LanDeviceScanner::Co_JoinMulticastGroup joining multicast on {}", address.to_string());
             try {
-                m_inSocket->set_option(asio::ip::multicast::join_group(DEVICE_DISCOVERY_MULTICAST_ADDRESS, address.to_v4()));
+                inSocket->set_option(asio::ip::multicast::join_group(DEVICE_DISCOVERY_MULTICAST_ADDRESS, address.to_v4()));
             } catch (const std::system_error& joinError) {
                 if (joinError.code() == asio::error::address_in_use) {
-                    Debug::LogWarning(
-                        "LanDeviceScanner::Co_JoinMulticastGroup skipping duplicate multicast registration on {} ({})",
-                        address.to_string(),
-                        joinError.what()
-                    );
                     continue;
                 }
 
                 if (IsTransientScannerNetworkError(joinError.code())) {
-                    Debug::LogWarning(
-                        "LanDeviceScanner::Co_JoinMulticastGroup skipping interface {} until it becomes routable ({})",
-                        address.to_string(),
-                        joinError.what()
-                    );
                     continue;
                 }
 
@@ -212,11 +210,11 @@ asio::awaitable<void> LanDeviceScanner::Co_JoinMulticastGroup() {
             }
         }
 
-        if (m_options.transmitProbes) {
-            asio::co_spawn(m_strand, Co_SendProbes(), asio::detached);
+        if (m_options.transmitProbes && outSocket) {
+            asio::co_spawn(m_strand, Co_SendProbes(generation, outSocket), asio::detached);
         }
 
-        asio::co_spawn(m_strand, Co_ReceiveResponses(), asio::detached);
+        asio::co_spawn(m_strand, Co_ReceiveResponses(generation, inSocket), asio::detached);
         Debug::Log(
             "LanDeviceScanner::Co_JoinMulticastGroup joined multicast group and started scanner tasks (transmitProbes: {})",
             m_options.transmitProbes
@@ -234,19 +232,26 @@ asio::awaitable<void> LanDeviceScanner::Co_LeaveMulticastGroup() {
     try {
         Debug::Log("LanDeviceScanner::Co_LeaveMulticastGroup stopping scan");
         m_isScanning.store(false);
+        m_scanGeneration.fetch_add(1);
 
-        if (m_inSocket != nullptr && m_inSocket->is_open()) {
-            m_inSocket->cancel();
-            m_inSocket->close();
+        if (m_inSocket != nullptr) {
+            std::error_code ec;
+            if (m_inSocket->is_open()) {
+                m_inSocket->cancel(ec);
+                ec.clear();
+                m_inSocket->close(ec);
+            }
             m_inSocket.reset();
-            Debug::Log("LanDeviceScanner::Co_LeaveMulticastGroup input socket closed");
         }
 
-        if (m_outSocket != nullptr && m_outSocket->is_open()) {
-            m_outSocket->cancel();
-            m_outSocket->close();
+        if (m_outSocket != nullptr) {
+            std::error_code ec;
+            if (m_outSocket->is_open()) {
+                m_outSocket->cancel(ec);
+                ec.clear();
+                m_outSocket->close(ec);
+            }
             m_outSocket.reset();
-            Debug::Log("LanDeviceScanner::Co_LeaveMulticastGroup output socket closed");
         }
 
     } catch (const std::system_error& errorCode) {
@@ -256,97 +261,116 @@ asio::awaitable<void> LanDeviceScanner::Co_LeaveMulticastGroup() {
     co_return;
 }
 
-asio::awaitable<void> LanDeviceScanner::Co_SendProbes() const {
+asio::awaitable<void> LanDeviceScanner::Co_SendProbes(const uint64_t generation, const std::shared_ptr<UDPSocket> outSocket) const {
     Debug::Log("LanDeviceScanner started sending probes");
 
     try {
         const UDPEndpoint multicastEndpoint(DEVICE_DISCOVERY_MULTICAST_ADDRESS, DEVICE_DISCOVERY_MULTICAST_PORT);
+        asio::steady_timer timer(m_context);
+        std::vector<uint8_t> buffer;
+        std::vector<IPAddress> cachedAddresses;
+        uint32_t probeCount = 0;
 
-        do {
-            std::vector<IPAddress> addresses = AddressResolver::GetAllPrivateIPv4();
+        while (m_isScanning.load() && generation == m_scanGeneration.load() && outSocket && outSocket->is_open()) {
+            // Refresh interface list every 5 probes (~5-12s) instead of every single second.
+            if (cachedAddresses.empty() || (probeCount % 5) == 0) {
+                cachedAddresses = AddressResolver::GetAllPrivateIPv4();
+            }
+
             const DeviceInfo deviceInfo = DeviceInfo::GetThisDeviceInfo();
-
-            std::vector<uint8_t> buffer;
+            const size_t serializedSize = deviceInfo.GetSerializedSize();
+            buffer.resize(serializedSize);
             size_t offset = 0;
-
-            buffer.resize(deviceInfo.GetSerializedSize());
             deviceInfo.Serialize(buffer, offset);
 
-            const asio::const_buffer constBuffer = asio::const_buffer(buffer.data(), buffer.size());
+            const asio::const_buffer constBuffer(buffer.data(), buffer.size());
 
-            for (const auto& address : addresses) {
+            for (const auto& address : cachedAddresses) {
+                if (!m_isScanning.load() || generation != m_scanGeneration.load() || !outSocket->is_open()) {
+                    co_return;
+                }
                 if (address.is_loopback()) {
                     continue;
                 }
 
                 std::error_code setOptionError;
-                m_outSocket->set_option(asio::ip::multicast::outbound_interface(address.to_v4()), setOptionError);
+                outSocket->set_option(asio::ip::multicast::outbound_interface(address.to_v4()), setOptionError);
                 if (setOptionError) {
                     if (IsTransientScannerNetworkError(setOptionError)) {
-                        Debug::LogWarning(
-                            "LanDeviceScanner::Co_SendProbes skipping unroutable interface {} ({})",
-                            address.to_string(),
-                            setOptionError.message()
-                        );
                         continue;
                     }
-
                     throw std::system_error(setOptionError);
                 }
 
                 std::error_code sendError;
-                co_await m_outSocket->async_send_to(
+                co_await outSocket->async_send_to(
                     constBuffer,
                     multicastEndpoint,
                     asio::redirect_error(asio::use_awaitable, sendError)
                 );
                 if (sendError) {
+                    if (sendError == asio::error::operation_aborted) {
+                        co_return;
+                    }
                     if (IsTransientScannerNetworkError(sendError)) {
-                        Debug::LogWarning(
-                            "LanDeviceScanner::Co_SendProbes send failed on {} but will retry ({})",
-                            address.to_string(),
-                            sendError.message()
-                        );
                         continue;
                     }
-
                     throw std::system_error(sendError);
                 }
             }
 
-            asio::steady_timer timer(m_context);
-            timer.expires_after(std::chrono::seconds(1));
-            co_await timer.async_wait(asio::use_awaitable);
-
-        } while (m_isScanning.load());
+            ++probeCount;
+            // Fast 1s probes for first 8 seconds for instant discovery, then relax to 2.5s to save mobile battery/radio.
+            const auto interval = (probeCount < 8)
+                ? std::chrono::milliseconds(1000)
+                : std::chrono::milliseconds(2500);
+            timer.expires_after(interval);
+            std::error_code timerEc;
+            co_await timer.async_wait(asio::redirect_error(asio::use_awaitable, timerEc));
+            if (timerEc == asio::error::operation_aborted) {
+                co_return;
+            }
+        }
 
     } catch (const std::system_error& errorCode) {
-        ProcessError(errorCode);
+        if (errorCode.code() != asio::error::operation_aborted) {
+            ProcessError(errorCode);
+        }
     }
 
     Debug::Log("LanDeviceScanner stopped sending probes");
 }
 
-asio::awaitable<void> LanDeviceScanner::Co_ReceiveResponses() {
+asio::awaitable<void> LanDeviceScanner::Co_ReceiveResponses(const uint64_t generation, const std::shared_ptr<UDPSocket> inSocket) {
     constexpr size_t RECEIVE_BUFFER_SIZE_ = 1024;
 
     Debug::Log("LanDeviceScanner started receiving probes");
 
     try {
-        DeviceInfo device = {};
-        std::vector<uint8_t> buffer;
-        buffer.reserve(RECEIVE_BUFFER_SIZE_);
+        DeviceInfo device{};
+        std::vector<uint8_t> buffer(RECEIVE_BUFFER_SIZE_);
 
-        do {
+        while (m_isScanning.load() && generation == m_scanGeneration.load() && inSocket && inSocket->is_open()) {
             buffer.resize(RECEIVE_BUFFER_SIZE_);
             asio::mutable_buffer mutableBuffer(buffer.data(), buffer.size());
             UDPEndpoint senderEndpoint;
 
-            size_t receivedBytes = co_await m_inSocket->async_receive_from(mutableBuffer, senderEndpoint, asio::use_awaitable);
+            std::error_code ec;
+            const size_t receivedBytes = co_await inSocket->async_receive_from(
+                mutableBuffer,
+                senderEndpoint,
+                asio::redirect_error(asio::use_awaitable, ec)
+            );
+            if (ec) {
+                if (ec == asio::error::operation_aborted || !m_isScanning.load() || generation != m_scanGeneration.load()) {
+                    break;
+                }
+                throw std::system_error(ec);
+            }
+
             buffer.resize(receivedBytes);
 
             std::size_t offset = 0;
-
             try {
                 device.Deserialize(buffer, offset);
             } catch (...) {
@@ -367,11 +391,12 @@ asio::awaitable<void> LanDeviceScanner::Co_ReceiveResponses() {
 
                 m_devicesLastProbe[device.deviceID] = GetTimeMS();
             }
-
-        } while (m_isScanning.load());
+        }
 
     } catch (const std::system_error& errorCode) {
-        ProcessError(errorCode);
+        if (errorCode.code() != asio::error::operation_aborted) {
+            ProcessError(errorCode);
+        }
     }
 
     Debug::Log("LanDeviceScanner stopped receiving probes");
@@ -388,6 +413,8 @@ void LanDeviceScanner::ProcessError(const asio::system_error& error) const {
     ConnectionManager::SendEvent(event);
 }
 
-size_t LanDeviceScanner::GetTimeMS() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+int64_t LanDeviceScanner::GetTimeMS() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
 }

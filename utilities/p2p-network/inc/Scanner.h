@@ -6,6 +6,7 @@
 #include <AsioCommon.h>
 #include <AwaitableFlag.h>
 #include <vector>
+#include <memory>
 #include <Packable.h>
 #include <boost/uuid.hpp>
 #include <DeviceInfo.h>
@@ -28,25 +29,26 @@ private:
     asio::awaitable<void> Co_RestartScan() const;
     asio::awaitable<void> Co_JoinMulticastGroup();
     asio::awaitable<void> Co_LeaveMulticastGroup();
-    asio::awaitable<void> Co_SendProbes() const;
-    asio::awaitable<void> Co_ReceiveResponses();
+    asio::awaitable<void> Co_SendProbes(uint64_t generation, std::shared_ptr<UDPSocket> outSocket) const;
+    asio::awaitable<void> Co_ReceiveResponses(uint64_t generation, std::shared_ptr<UDPSocket> inSocket);
 
     void ProcessError(const asio::system_error& error) const;
 
-    static size_t GetTimeMS();
+    static int64_t GetTimeMS();
     static LanDeviceScanner* s_instance;
 
     IOContext& m_context;
     IOContextStrand m_strand;
     std::mutex m_mutex;
 
-    std::unordered_map<boost::uuids::uuid, size_t> m_devicesLastProbe;
+    std::unordered_map<boost::uuids::uuid, int64_t> m_devicesLastProbe;
 
-    std::unique_ptr<UDPSocket> m_outSocket;
-    std::unique_ptr<UDPSocket> m_inSocket;
+    std::shared_ptr<UDPSocket> m_outSocket;
+    std::shared_ptr<UDPSocket> m_inSocket;
 
     std::vector<DeviceInfo> m_discoveredDevices;
     Options m_options{};
+    std::atomic<uint64_t> m_scanGeneration{0};
     std::atomic<bool> m_isScanning{false};
 };
 

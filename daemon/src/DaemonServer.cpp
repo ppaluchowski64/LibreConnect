@@ -49,6 +49,7 @@ asio::awaitable<void> DaemonServer::SeekConnections() {
             );
 
             co_await m_acceptor->async_accept(clientData->m_socket, asio::use_awaitable);
+            ConfigureLowLatencyTcpSocket(clientData->m_socket);
             Debug::Log("DaemonServer: New client accepted");
 
             {
@@ -82,7 +83,9 @@ asio::awaitable<void> DaemonServer::ProcessClient(std::shared_ptr<ClientData> cl
             }
 
             const auto package = std::make_unique<Package<DaemonPackage>>(header);
-            co_await asio::async_read(client->m_socket, asio::buffer(package->GetRawBody(), header.size), asio::use_awaitable);
+            if (header.size > 0) {
+                co_await asio::async_read(client->m_socket, asio::buffer(package->GetRawBody(), header.size), asio::use_awaitable);
+            }
 
             const DaemonPackage type = static_cast<DaemonPackage>(header.type);
 

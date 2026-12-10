@@ -7,14 +7,14 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <boost/endian/conversion.hpp>
 #include <boost/uuid/uuid.hpp>
-#include <boost/uuid/uuid_io.hpp>
-#include <boost/uuid/string_generator.hpp>
 
 typedef boost::uuids::uuid uuid;
+using SerializedLengthType = uint32_t;
 
 inline void EnsureSerializeSpace(const std::vector<uint8_t>& buffer, const size_t offset, const size_t required) {
     if (offset > buffer.size() || required > buffer.size() - offset) {
@@ -80,7 +80,7 @@ inline size_t GetObjectSerializedSize(const std::string& object);
 
 inline void SerializeObject(const uuid& object, std::vector<uint8_t>& buffer, size_t& offset);
 inline void DeserializeObject(uuid& object, const std::vector<uint8_t>& buffer, size_t& offset);
-inline size_t GetObjectSerializedSize(const uuid& object);
+constexpr size_t GetObjectSerializedSize(const uuid& object);
 
 template <Packable T>
 inline void SerializeObject(const T& object, std::vector<uint8_t>& buffer, size_t& offset);
@@ -112,6 +112,11 @@ inline size_t GetObjectSerializedSize(const std::vector<T>& object);
 
 template <Primitive T>
 inline void SerializeObject(T object, std::vector<uint8_t>& buffer, size_t& offset) {
+    if constexpr (std::is_same_v<std::remove_cvref_t<T>, size_t> && sizeof(size_t) != sizeof(uint64_t)) {
+        const uint64_t wide = static_cast<uint64_t>(object);
+        SerializeObject(wide, buffer, offset);
+        return;
+    }
     EnsureSerializeSpace(buffer, offset, sizeof(object));
     boost::endian::native_to_big_inplace(object);
     std::memcpy(&buffer[offset], &object, sizeof(object));
@@ -120,6 +125,12 @@ inline void SerializeObject(T object, std::vector<uint8_t>& buffer, size_t& offs
 
 template <Primitive T>
 inline void DeserializeObject(T& object, const std::vector<uint8_t>& buffer, size_t& offset) {
+    if constexpr (std::is_same_v<std::remove_cvref_t<T>, size_t> && sizeof(size_t) != sizeof(uint64_t)) {
+        uint64_t wide = 0;
+        DeserializeObject(wide, buffer, offset);
+        object = static_cast<size_t>(wide);
+        return;
+    }
     if (offset > buffer.size() || sizeof(object) > buffer.size() - offset) {
         throw std::runtime_error("DeserializeObject primitive out of bounds");
     }
@@ -130,21 +141,27 @@ inline void DeserializeObject(T& object, const std::vector<uint8_t>& buffer, siz
 
 template <Primitive T>
 constexpr size_t GetObjectSerializedSize(const T& object) {
+    if constexpr (std::is_same_v<std::remove_cvref_t<T>, size_t> && sizeof(size_t) != sizeof(uint64_t)) {
+        return sizeof(uint64_t);
+    }
     return sizeof(object);
 }
 
 inline void SerializeObject(const std::string& object, std::vector<uint8_t>& buffer, size_t& offset) {
-    const size_t size = object.size();
+    if (object.size() > static_cast<size_t>(std::numeric_limits<SerializedLengthType>::max())) {
+        throw std::runtime_error("SerializeObject string exceeds uint32_t max length");
+    }
+    const SerializedLengthType size = static_cast<SerializedLengthType>(object.size());
     SerializeObject(size, buffer, offset);
     if (!object.empty()) {
         EnsureSerializeSpace(buffer, offset, object.size());
-        std::memcpy(&buffer[offset], object.c_str(), object.size());
+        std::memcpy(&buffer[offset], object.data(), object.size());
         offset += object.size();
     }
 }
 
 inline void DeserializeObject(std::string& object, const std::vector<uint8_t>& buffer, size_t& offset) {
-    size_t size;
+    SerializedLengthType size = 0;
     DeserializeObject(size, buffer, offset);
     if (size == 0) {
         object.clear();
@@ -154,28 +171,30 @@ inline void DeserializeObject(std::string& object, const std::vector<uint8_t>& b
         throw std::runtime_error("DeserializeObject string out of bounds");
     }
     object.resize(size);
-    std::memcpy(&object[0], &buffer[offset], size);
+    std::memcpy(object.data(), &buffer[offset], size);
     offset += size;
 }
 
 inline size_t GetObjectSerializedSize(const std::string& object) {
-    return sizeof(size_t) + object.size();
+    return sizeof(SerializedLengthType) + object.size();
 }
 
 inline void SerializeObject(const uuid& object, std::vector<uint8_t>& buffer, size_t& offset) {
-    const std::string uuidStr = boost::uuids::to_string(object);
-    SerializeObject(uuidStr, buffer, offset);
+    EnsureSerializeSpace(buffer, offset, uuid::static_size());
+    std::memcpy(&buffer[offset], object.data, uuid::static_size());
+    offset += uuid::static_size();
 }
 
 inline void DeserializeObject(uuid& object, const std::vector<uint8_t>& buffer, size_t& offset) {
-    std::string uuidStr;
-    DeserializeObject(uuidStr, buffer, offset);
-    static boost::uuids::string_generator generator;
-    object = generator(uuidStr);
+    if (offset > buffer.size() || uuid::static_size() > buffer.size() - offset) {
+        throw std::runtime_error("DeserializeObject uuid out of bounds");
+    }
+    std::memcpy(object.data, &buffer[offset], uuid::static_size());
+    offset += uuid::static_size();
 }
 
-inline size_t GetObjectSerializedSize(const uuid& object) {
-    return sizeof(size_t) + 36; // Size prefix + UUID characters
+constexpr size_t GetObjectSerializedSize(const uuid&) {
+    return uuid::static_size();
 }
 
 template <Packable T>
@@ -221,14 +240,13 @@ inline void SerializeObject(const std::optional<T>& opt, std::vector<uint8_t>& b
 
 template <typename T>
 inline void DeserializeObject(std::optional<T>& opt, const std::vector<uint8_t>& buffer, size_t& offset) {
-    bool hasValue;
+    bool hasValue = false;
     DeserializeObject(hasValue, buffer, offset);
     if (hasValue) {
-        T value;
+        T& value = opt.emplace();
         DeserializeObject(value, buffer, offset);
-        opt = value;
     } else {
-        opt = std::nullopt;
+        opt.reset();
     }
 }
 
@@ -239,29 +257,60 @@ inline size_t GetObjectSerializedSize(const std::optional<T>& opt) {
 
 template <typename T>
 inline void SerializeObject(const std::vector<T>& object, std::vector<uint8_t>& buffer, size_t& offset) {
-    const size_t size = object.size();
+    if (object.size() > static_cast<size_t>(std::numeric_limits<SerializedLengthType>::max())) {
+        throw std::runtime_error("SerializeObject vector exceeds uint32_t max length");
+    }
+    const SerializedLengthType size = static_cast<SerializedLengthType>(object.size());
     SerializeObject(size, buffer, offset);
-    for (const auto& element : object) {
-        SerializeObject(element, buffer, offset);
+    if constexpr (Primitive<T> && sizeof(T) == 1 && !std::is_same_v<std::remove_cvref_t<T>, bool>) {
+        if (size > 0) {
+            EnsureSerializeSpace(buffer, offset, size);
+            std::memcpy(&buffer[offset], object.data(), size);
+            offset += size;
+        }
+    } else if constexpr (Primitive<T>) {
+        if (size > 0) {
+            const size_t totalBytes = static_cast<size_t>(size) * sizeof(T);
+            EnsureSerializeSpace(buffer, offset, totalBytes);
+            for (const T element : object) {
+                T bigVal = element;
+                boost::endian::native_to_big_inplace(bigVal);
+                std::memcpy(&buffer[offset], &bigVal, sizeof(T));
+                offset += sizeof(T);
+            }
+        }
+    } else {
+        for (const auto& element : object) {
+            SerializeObject(element, buffer, offset);
+        }
     }
 }
 
 template <Primitive T>
 inline void DeserializeObject(std::vector<T>& object, const std::vector<uint8_t>& buffer, size_t& offset) {
-    size_t size;
+    SerializedLengthType size = 0;
     DeserializeObject(size, buffer, offset);
     if (offset > buffer.size() || size > (buffer.size() - offset) / sizeof(T)) {
         throw std::runtime_error("DeserializeObject vector<primitive> out of bounds");
     }
     object.resize(size);
-    for (auto& element : object) {
-        DeserializeObject(element, buffer, offset);
+    if constexpr (sizeof(T) == 1 && !std::is_same_v<std::remove_cvref_t<T>, bool>) {
+        if (size > 0) {
+            std::memcpy(object.data(), &buffer[offset], size);
+            offset += size;
+        }
+    } else {
+        for (T& element : object) {
+            std::memcpy(&element, &buffer[offset], sizeof(T));
+            boost::endian::big_to_native_inplace(element);
+            offset += sizeof(T);
+        }
     }
 }
 
 template <typename T>
 inline void DeserializeObject(std::vector<T>& object, const std::vector<uint8_t>& buffer, size_t& offset) {
-    size_t size;
+    SerializedLengthType size = 0;
     DeserializeObject(size, buffer, offset);
     if (offset > buffer.size()) {
         throw std::runtime_error("DeserializeObject vector out of bounds");
@@ -279,11 +328,17 @@ inline void DeserializeObject(std::vector<T>& object, const std::vector<uint8_t>
 
 template <typename T>
 inline size_t GetObjectSerializedSize(const std::vector<T>& object) {
-    size_t result = sizeof(size_t);
-    for (const auto& element : object) {
-        result += GetObjectSerializedSize(element);
+    if constexpr (Primitive<T>) {
+        return sizeof(SerializedLengthType) + object.size() * sizeof(T);
+    } else if constexpr (std::is_same_v<std::remove_cvref_t<T>, uuid>) {
+        return sizeof(SerializedLengthType) + object.size() * uuid::static_size();
+    } else {
+        size_t result = sizeof(SerializedLengthType);
+        for (const auto& element : object) {
+            result += GetObjectSerializedSize(element);
+        }
+        return result;
     }
-    return result;
 }
 
 #endif //PACKABLE_H

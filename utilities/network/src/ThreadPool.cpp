@@ -1,5 +1,6 @@
 #include <ThreadPool.h>
 #include <DebugLog.h>
+#include <algorithm>
 
 ThreadPool* ThreadPool::s_instance{nullptr};
 std::once_flag ThreadPool::s_flag{};
@@ -30,9 +31,14 @@ void ThreadPool::StartImpl() {
 
     unsigned int threadCount = std::thread::hardware_concurrency();
     if (threadCount == 0) {
-        Debug::LogWarning("ThreadPool: hardware_concurrency returned 0, using 1 thread");
-        threadCount = 1;
+        Debug::LogWarning("ThreadPool: hardware_concurrency returned 0, using 2 threads");
+        threadCount = 2;
     }
+#ifdef MOBILE_DEVICE
+    threadCount = std::clamp(threadCount, 2u, 4u);
+#else
+    threadCount = std::clamp(threadCount, 2u, 8u);
+#endif
 
     s_instance->m_threads.reserve(threadCount);
     Debug::Log("ThreadPool: starting {} worker threads", threadCount);

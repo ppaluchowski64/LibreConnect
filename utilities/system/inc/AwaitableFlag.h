@@ -4,9 +4,10 @@
 #include <asio.hpp>
 #include <asio/awaitable.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/strand.hpp>
 #include <chrono>
 #include <atomic>
-#include <algorithm>
+#include <memory>
 
 class AwaitableFlag {
 public:
@@ -16,43 +17,33 @@ public:
     };
 
     explicit AwaitableFlag(const asio::any_io_executor& executor)
-        : m_executor(executor), m_timer(executor), m_flag(false) {}
+        : m_state(std::make_shared<State>(executor)) {}
 
     void Reset() {
-        m_flag.store(false, std::memory_order_release);
+        m_state->flag.store(false, std::memory_order_seq_cst);
     }
 
     void Signal() {
-        m_flag.store(true, std::memory_order_release);
-        m_timer.cancel();
+        m_state->flag.store(true, std::memory_order_seq_cst);
+        if (m_state->waiting.load(std::memory_order_seq_cst)) {
+            std::shared_ptr<State> state = m_state;
+            asio::post(state->strand, [state = std::move(state)]() {
+                state->timer.cancel();
+            });
+        }
     }
 
     asio::awaitable<Result> Wait(const std::chrono::time_point<std::chrono::steady_clock> timeout = asio::steady_timer::time_point::max()) {
-        const bool hasTimeout = timeout != asio::steady_timer::time_point::max();
-        constexpr auto POLL_INTERVAL = std::chrono::milliseconds(250);
-
-        while (true) {
-            if (TryConsume()) {
-                co_return Result::SUCCESS;
-            }
-
-            const auto now = std::chrono::steady_clock::now();
-            if (hasTimeout && now >= timeout) {
-                co_return Result::TIMEOUT;
-            }
-
-            const auto nextWakeTime = hasTimeout
-                ? std::min(timeout, now + POLL_INTERVAL)
-                : now + POLL_INTERVAL;
-            m_timer.expires_at(nextWakeTime);
-
-            asio::error_code errorCode;
-            co_await m_timer.async_wait(asio::redirect_error(asio::use_awaitable, errorCode));
-
-            if (errorCode != asio::error::operation_aborted && hasTimeout && std::chrono::steady_clock::now() >= timeout) {
-                co_return Result::TIMEOUT;
-            }
+        if (TryConsume()) {
+            co_return Result::SUCCESS;
         }
+
+        std::shared_ptr<State> state = m_state;
+        co_return co_await asio::co_spawn(
+            state->strand,
+            WaitOnStrand(state, timeout),
+            asio::use_awaitable
+        );
     }
 
     template <typename Rep, typename Period>
@@ -62,14 +53,60 @@ public:
     }
 
 private:
-    bool TryConsume() {
-        return m_flag.exchange(false, std::memory_order_acq_rel);
+    struct State {
+        explicit State(const asio::any_io_executor& executor)
+            : strand(asio::make_strand(executor)), timer(strand) {}
+
+        asio::strand<asio::any_io_executor> strand;
+        asio::steady_timer timer;
+        std::atomic<bool> flag{false};
+        std::atomic<bool> waiting{false};
+    };
+
+    struct WaitingGuard {
+        std::atomic<bool>& waiting;
+        ~WaitingGuard() {
+            waiting.store(false, std::memory_order_release);
+        }
+    };
+
+    static asio::awaitable<Result> WaitOnStrand(
+        const std::shared_ptr<State> state,
+        const std::chrono::time_point<std::chrono::steady_clock> timeout
+    ) {
+        const bool hasTimeout = timeout != asio::steady_timer::time_point::max();
+        WaitingGuard guard{state->waiting};
+
+        while (true) {
+            state->waiting.store(true, std::memory_order_seq_cst);
+            if (state->flag.exchange(false, std::memory_order_seq_cst)) {
+                co_return Result::SUCCESS;
+            }
+
+            if (hasTimeout && std::chrono::steady_clock::now() >= timeout) {
+                co_return Result::TIMEOUT;
+            }
+
+            state->timer.expires_at(timeout);
+
+            asio::error_code errorCode;
+            co_await state->timer.async_wait(asio::redirect_error(asio::use_awaitable, errorCode));
+
+            if (state->flag.exchange(false, std::memory_order_seq_cst)) {
+                co_return Result::SUCCESS;
+            }
+
+            if (errorCode != asio::error::operation_aborted && hasTimeout && std::chrono::steady_clock::now() >= timeout) {
+                co_return Result::TIMEOUT;
+            }
+        }
     }
 
-    asio::any_io_executor m_executor;
-    asio::steady_timer    m_timer;
-    std::atomic<bool>     m_flag;
+    bool TryConsume() {
+        return m_state->flag.exchange(false, std::memory_order_seq_cst);
+    }
 
+    std::shared_ptr<State> m_state;
 };
 
 #endif//AWAITABLE_FLAG_H_

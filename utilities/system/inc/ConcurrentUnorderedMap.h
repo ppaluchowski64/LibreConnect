@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 template<typename Key, typename Value, typename Hash = std::hash<Key>>
@@ -15,48 +16,40 @@ public:
 
     void InsertOrAssign(const Key& key, const Value& value) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_map[key] = value;
+        m_map.insert_or_assign(key, value);
     }
 
     void InsertOrAssign(Key&& key, const Value& value) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_map[key] = value;
+        m_map.insert_or_assign(std::move(key), value);
     }
 
     void InsertOrAssign(const Key& key, Value&& value) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_map[key] = std::forward<Value>(value);
+        m_map.insert_or_assign(key, std::move(value));
     }
 
     void InsertOrAssign(Key&& key, Value&& value) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_map[key] = std::forward<Value>(value);
+        m_map.insert_or_assign(std::move(key), std::move(value));
     }
 
     void Erase(const Key& key) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_map.contains(key)) {
-            return;
-        }
-
         m_map.erase(key);
     }
 
     void Erase(Key&& key) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_map.contains(key)) {
-            return;
-        }
-
         m_map.erase(key);
     }
-
 
     std::optional<Value> Get(const Key& key) {
         std::lock_guard<std::mutex> lock(m_mutex);
 
-        if (m_map.contains(key)) {
-            return m_map.at(key);
+        const auto it = m_map.find(key);
+        if (it != m_map.end()) {
+            return it->second;
         }
 
         return std::nullopt;
@@ -65,8 +58,9 @@ public:
     std::optional<Value> Get(Key&& key) {
         std::lock_guard<std::mutex> lock(m_mutex);
 
-        if (m_map.contains(key)) {
-            return m_map.at(key);
+        const auto it = m_map.find(key);
+        if (it != m_map.end()) {
+            return it->second;
         }
 
         return std::nullopt;
@@ -75,10 +69,10 @@ public:
     std::optional<Value> Pop(const Key& key) {
         std::lock_guard<std::mutex> lock(m_mutex);
 
-        if (m_map.contains(key)) {
-            std::optional<Value> value = std::move(m_map.at(key));
-            m_map.erase(key);
-
+        const auto it = m_map.find(key);
+        if (it != m_map.end()) {
+            std::optional<Value> value = std::move(it->second);
+            m_map.erase(it);
             return value;
         }
 
@@ -102,8 +96,9 @@ public:
     bool Assign(const Key& key, Value&& value) {
         std::lock_guard<std::mutex> lock(m_mutex);
 
-        if (m_map.contains(key)) {
-            m_map.at(key) = std::move(value);
+        const auto it = m_map.find(key);
+        if (it != m_map.end()) {
+            it->second = std::move(value);
             return true;
         }
 

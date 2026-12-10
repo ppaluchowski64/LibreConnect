@@ -6,12 +6,16 @@
 #include <Events.h>
 #include <PrimaryConnection.h>
 #include <asio/buffer.hpp>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
 
-static constexpr size_t HEARTBEAT_INTERVAL = 2000;
-static constexpr size_t HEARTBEAT_MONITOR_INTERVAL = 30000;
+static constexpr int64_t HEARTBEAT_IDLE_INTERVAL_MS = 8000;
+static constexpr int64_t HEARTBEAT_CHECK_INTERVAL_MS = 5000;
+static constexpr int64_t HEARTBEAT_TIMEOUT_MS = 20000;
+static constexpr size_t COALESCE_TLS_RECORD_MAX = 16384;
 
 class ConnectionManager;
 
@@ -52,6 +56,12 @@ bool VerifyPairingPeerFingerprint(SSLSocket* socket, const InitialConnectionData
 }
 }
 
+int64_t PrimaryConnection::MonotonicNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+}
+
 PrimaryConnection::PrimaryConnection()
     : m_context(ThreadPool::GetContext()), m_strand(asio::make_strand(m_context)), m_sslContext(nullptr), m_socket(nullptr),
       m_sendFlag(m_context.get_executor()), m_receiveFlag(std::make_shared<AwaitableFlag>(m_context.get_executor())) {
@@ -59,6 +69,37 @@ PrimaryConnection::PrimaryConnection()
 
 std::shared_ptr<PrimaryConnection> PrimaryConnection::Create() {
     return std::make_shared<PrimaryConnection>();
+}
+
+void PrimaryConnection::EnqueueOutbound(std::unique_ptr<Package<PC_PackageType>> package, const PC_PackageType type) {
+    if (!package) {
+        return;
+    }
+
+    const size_t frameSize = package->GetFrameSize();
+    if (package->GetHeaderCopy().size > MAX_PACKAGE_SIZE) {
+        Debug::LogError(
+            "PrimaryConnection: Refusing to send oversized package type {} ({} bytes > {} max)",
+            static_cast<int>(type),
+            package->GetHeaderCopy().size,
+            MAX_PACKAGE_SIZE
+        );
+        return;
+    }
+
+    const uint64_t queued = m_outboundQueuedBytes.fetch_add(frameSize, std::memory_order_acq_rel) + frameSize;
+    if (queued > MAX_OUTBOUND_QUEUED_BYTES && type != PC_PackageType::HEARTBEAT) {
+        m_outboundQueuedBytes.fetch_sub(frameSize, std::memory_order_acq_rel);
+        Debug::LogWarning(
+            "PrimaryConnection: Outbound queue full ({} bytes), dropping package type {}",
+            queued,
+            static_cast<int>(type)
+        );
+        return;
+    }
+
+    m_packageOut.enqueue(std::move(package));
+    m_sendFlag.Signal();
 }
 
 void PrimaryConnection::Connect(const std::shared_ptr<SSLContext_>& sslContext, const InitialConnectionData& data) {
@@ -74,10 +115,8 @@ void PrimaryConnection::Disconnect(const std::error_code errorCode, const bool c
 }
 
 std::optional<std::unique_ptr<Package<PC_PackageType>>> PrimaryConnection::GetPackage() {
-    static thread_local moodycamel::ConsumerToken consumerToken(m_packageIn);
-
-    if (std::unique_ptr<Package<PC_PackageType>> package; m_packageIn.try_dequeue(consumerToken, package)) {
-        m_inboundQueuedBytes -= package->GetHeader().size;
+    if (std::unique_ptr<Package<PC_PackageType>> package; m_packageIn.try_dequeue(package)) {
+        m_inboundQueuedBytes.fetch_sub(package->GetHeaderCopy().size, std::memory_order_relaxed);
         return std::move(package);
     }
 
@@ -89,17 +128,8 @@ std::shared_ptr<AwaitableFlag> PrimaryConnection::GetReceiveFlag() const {
 }
 
 IPAddress PrimaryConnection::GetPeerAddress() const {
-    if (!m_socket || !m_socket->lowest_layer().is_open()) {
-        return {};
-    }
-
-    std::error_code errorCode;
-    const TCPEndpoint endpoint = m_socket->lowest_layer().remote_endpoint(errorCode);
-    if (errorCode) {
-        return {};
-    }
-
-    return endpoint.address();
+    std::lock_guard<std::mutex> lock(m_peerDataMutex);
+    return m_peerAddress;
 }
 
 uuid PrimaryConnection::GetPeerUUID() {
@@ -116,11 +146,11 @@ bool PrimaryConnection::HasPendingPackages() const {
 }
 
 void PrimaryConnection::MarkHeartbeatReceived() {
-    m_heartbeatReceived.store(true);
+    m_lastReceiveMs.store(MonotonicNowMs(), std::memory_order_relaxed);
 }
 
 ConnectionState PrimaryConnection::GetConnectionState() const {
-    return m_connectionState.load();
+    return m_connectionState.load(std::memory_order_acquire);
 }
 
 std::string PrimaryConnection::GetPeerDeviceName() {
@@ -137,7 +167,7 @@ asio::awaitable<void> PrimaryConnection::CoConnect(const std::shared_ptr<SSLCont
     const uint64_t generation = ++m_connectionGeneration;
     m_sslContext = sslContext;
     m_disconnectedEventSent.store(false);
-    m_connectionState.store(ConnectionState::CONNECTING);
+    m_connectionState.store(ConnectionState::CONNECTING, std::memory_order_release);
 
     try {
         TCPEndpoint endpoint(asio::ip::make_address_v4(data.deviceInfo.deviceAddress), data.deviceInfo.deviceAddressPort);
@@ -150,6 +180,7 @@ asio::awaitable<void> PrimaryConnection::CoConnect(const std::shared_ptr<SSLCont
         m_socket = socket;
 
         co_await asio::async_connect(socket->lowest_layer(), std::initializer_list<TCPEndpoint>{endpoint}, asio::use_awaitable);
+        ConfigureLowLatencyTcpSocket(socket->lowest_layer());
 
         Debug::Log("PrimaryConnection: TCP Connection established. Starting SSL handshake...");
         co_await socket->async_handshake(SSLStreamBase::client, asio::use_awaitable);
@@ -162,16 +193,19 @@ asio::awaitable<void> PrimaryConnection::CoConnect(const std::shared_ptr<SSLCont
             );
         }
 
-        Debug::Log("PrimaryConnection: Accepted TLS primary connection to {}:{}", m_socket->lowest_layer().remote_endpoint().address().to_string(), m_socket->lowest_layer().remote_endpoint().port());
-
-        m_connectionState.store(ConnectionState::CONNECTED);
-        m_heartbeatReceived.store(false);
+        const TCPEndpoint remoteEndpoint = socket->lowest_layer().remote_endpoint();
+        Debug::Log("PrimaryConnection: Accepted TLS primary connection to {}:{}", remoteEndpoint.address().to_string(), remoteEndpoint.port());
 
         {
             std::lock_guard<std::mutex> lock(m_peerDataMutex);
             m_peerData.emplace(data.deviceInfo);
+            m_peerAddress = remoteEndpoint.address();
         }
 
+        const int64_t nowMs = MonotonicNowMs();
+        m_lastSendMs.store(nowMs, std::memory_order_relaxed);
+        m_lastReceiveMs.store(nowMs, std::memory_order_relaxed);
+        m_connectionState.store(ConnectionState::CONNECTED, std::memory_order_release);
 
 #if defined(DESKTOP_DEVICE)
         ConnectionManager::GetDaemonClient(true)->ConnectedSignal(data.deviceInfo.deviceID);
@@ -208,7 +242,7 @@ asio::awaitable<void> PrimaryConnection::CoSeek(const std::shared_ptr<SSLContext
     const uint64_t generation = ++m_connectionGeneration;
     m_sslContext = sslContext;
     m_disconnectedEventSent.store(false);
-    m_connectionState.store(ConnectionState::CONNECTING);
+    m_connectionState.store(ConnectionState::CONNECTING, std::memory_order_release);
 
     try {
         co_await CoCleanupConnection();
@@ -237,6 +271,7 @@ asio::awaitable<void> PrimaryConnection::CoSeek(const std::shared_ptr<SSLContext
         );
 
         co_await acceptor->async_accept(socket->lowest_layer(), asio::use_awaitable);
+        ConfigureLowLatencyTcpSocket(socket->lowest_layer());
         Debug::Log("PrimaryConnection: Incoming connection accepted. Starting SSL handshake as server...");
 
         co_await socket->async_handshake(SSLStreamBase::server, asio::use_awaitable);
@@ -249,10 +284,20 @@ asio::awaitable<void> PrimaryConnection::CoSeek(const std::shared_ptr<SSLContext
             );
         }
 
-        Debug::Log("PrimaryConnection: Accepted TLS primary connection to {}:{}", m_socket->lowest_layer().remote_endpoint().address().to_string(), m_socket->lowest_layer().remote_endpoint().port());
+        const TCPEndpoint remoteEndpoint = socket->lowest_layer().remote_endpoint();
+        Debug::Log("PrimaryConnection: Accepted TLS primary connection to {}:{}", remoteEndpoint.address().to_string(), remoteEndpoint.port());
 
-        m_connectionState.store(ConnectionState::CONNECTED);
-        m_heartbeatReceived.store(false);
+        {
+            std::lock_guard<std::mutex> lock(m_peerDataMutex);
+            m_peerData.emplace(data.deviceInfo);
+            m_peerAddress = remoteEndpoint.address();
+        }
+
+        const int64_t nowMs = MonotonicNowMs();
+        m_lastSendMs.store(nowMs, std::memory_order_relaxed);
+        m_lastReceiveMs.store(nowMs, std::memory_order_relaxed);
+        m_connectionState.store(ConnectionState::CONNECTED, std::memory_order_release);
+
 #if defined(DESKTOP_DEVICE)
         ConnectionManager::GetDaemonClient(true)->ConnectedSignal(data.deviceInfo.deviceID);
 #endif
@@ -263,11 +308,6 @@ asio::awaitable<void> PrimaryConnection::CoSeek(const std::shared_ptr<SSLContext
 
         const std::unique_ptr<QEvent> event = std::make_unique<ConnectedEvent>(EventResult::SUCCESS);
         ConnectionManager::SendEvent(event);
-
-        {
-            std::lock_guard<std::mutex> lock(m_peerDataMutex);
-            m_peerData.emplace(data.deviceInfo);
-        }
 
         if (data.initialConnectionMode != InitialConnectionMode::CONNECTION_WITHOUT_PAIR) {
             SavePairData(data);
@@ -296,7 +336,7 @@ asio::awaitable<void> PrimaryConnection::CoDisconnect(const std::error_code erro
 
     Debug::Log("PrimaryConnection: Disconnecting primary connection. Reason: {} (code: {})", errorCode.message(), errorCode.value());
 
-    m_connectionState.store(ConnectionState::DISCONNECTING);
+    m_connectionState.store(ConnectionState::DISCONNECTING, std::memory_order_release);
     ++m_connectionGeneration;
     m_sendFlag.Signal();
     m_receiveFlag->Signal();
@@ -304,8 +344,7 @@ asio::awaitable<void> PrimaryConnection::CoDisconnect(const std::error_code erro
 
     co_await CoCleanupConnection();
     ClearQueuedPackages();
-    m_heartbeatReceived.store(false);
-    m_connectionState.store(ConnectionState::DISCONNECTED);
+    m_connectionState.store(ConnectionState::DISCONNECTED, std::memory_order_release);
 
 #if defined(DESKTOP_DEVICE)
     const std::shared_ptr<DaemonClient> daemonClient = ConnectionManager::GetDaemonClient(false);
@@ -317,6 +356,7 @@ asio::awaitable<void> PrimaryConnection::CoDisconnect(const std::error_code erro
     {
         std::lock_guard<std::mutex> lock(m_peerDataMutex);
         m_peerData.reset();
+        m_peerAddress = IPAddress{};
     }
 
     Debug::Log("PrimaryConnection: Disconnected TLS primary connection successfully.");
@@ -342,30 +382,86 @@ asio::awaitable<void> PrimaryConnection::CoSend(const uint64_t generation, const
     try {
         const std::shared_ptr<PrimaryConnection> self = shared_from_this();
         moodycamel::ConsumerToken token(m_packageOut);
+        std::vector<uint8_t> coalesceBuffer;
+        coalesceBuffer.reserve(COALESCE_TLS_RECORD_MAX);
 
         Debug::Log("PrimaryConnection: Starting CoSend loop.");
 
-        while (m_connectionState.load() == ConnectionState::CONNECTED && generation == m_connectionGeneration.load()) {
+        while (m_connectionState.load(std::memory_order_acquire) == ConnectionState::CONNECTED &&
+               generation == m_connectionGeneration.load()) {
             co_await m_sendFlag.Wait();
 
-            std::vector<uint8_t> buffer;
-            buffer.resize(PackageHeader::GetSerializedSize());
-
-            while (m_connectionState.load() == ConnectionState::CONNECTED && generation == m_connectionGeneration.load()) {
-                if (std::unique_ptr<Package<PC_PackageType>> package; m_packageOut.try_dequeue(token, package)) {
-                    PackageHeader& header = package->GetHeader();
-
-                    std::size_t offset = 0;
-                    header.Serialize(buffer, offset);
-
-                    std::vector<asio::const_buffer> constBuffers {
-                        asio::const_buffer(buffer.data(), buffer.size()),
-                        asio::const_buffer(package->GetRawBody(), header.size)
-                    };
-
-                    co_await asio::async_write(*socket, constBuffers, asio::use_awaitable);
-                } else {
+            while (m_connectionState.load(std::memory_order_acquire) == ConnectionState::CONNECTED &&
+                   generation == m_connectionGeneration.load()) {
+                std::unique_ptr<Package<PC_PackageType>> firstPkg;
+                if (!m_packageOut.try_dequeue(token, firstPkg)) {
                     break;
+                }
+
+                const size_t firstSize = firstPkg->GetFrameSize();
+                m_outboundQueuedBytes.fetch_sub(firstSize, std::memory_order_relaxed);
+
+                // If another package is waiting and both fit inside a single 16KB TLS record, coalesce into one SSL_write.
+                std::unique_ptr<Package<PC_PackageType>> secondPkg;
+                if (firstSize < COALESCE_TLS_RECORD_MAX && m_packageOut.try_dequeue(token, secondPkg)) {
+                    const size_t secondSize = secondPkg->GetFrameSize();
+                    m_outboundQueuedBytes.fetch_sub(secondSize, std::memory_order_relaxed);
+
+                    if (firstSize + secondSize <= COALESCE_TLS_RECORD_MAX) {
+                        coalesceBuffer.clear();
+                        coalesceBuffer.insert(coalesceBuffer.end(), firstPkg->GetRawFrame(), firstPkg->GetRawFrame() + firstSize);
+                        coalesceBuffer.insert(coalesceBuffer.end(), secondPkg->GetRawFrame(), secondPkg->GetRawFrame() + secondSize);
+
+                        std::unique_ptr<Package<PC_PackageType>> overflowPkg;
+                        while (coalesceBuffer.size() < COALESCE_TLS_RECORD_MAX) {
+                            std::unique_ptr<Package<PC_PackageType>> nextPkg;
+                            if (!m_packageOut.try_dequeue(token, nextPkg)) {
+                                break;
+                            }
+                            const size_t nextSize = nextPkg->GetFrameSize();
+                            m_outboundQueuedBytes.fetch_sub(nextSize, std::memory_order_relaxed);
+                            if (coalesceBuffer.size() + nextSize <= COALESCE_TLS_RECORD_MAX) {
+                                coalesceBuffer.insert(coalesceBuffer.end(), nextPkg->GetRawFrame(), nextPkg->GetRawFrame() + nextSize);
+                            } else {
+                                overflowPkg = std::move(nextPkg);
+                                break;
+                            }
+                        }
+
+                        co_await asio::async_write(*socket, asio::buffer(coalesceBuffer), asio::use_awaitable);
+                        m_lastSendMs.store(MonotonicNowMs(), std::memory_order_relaxed);
+
+                        if (overflowPkg) {
+                            co_await asio::async_write(
+                                *socket,
+                                asio::const_buffer(overflowPkg->GetRawFrame(), overflowPkg->GetFrameSize()),
+                                asio::use_awaitable
+                            );
+                            m_lastSendMs.store(MonotonicNowMs(), std::memory_order_relaxed);
+                        }
+                    } else {
+                        co_await asio::async_write(
+                            *socket,
+                            asio::const_buffer(firstPkg->GetRawFrame(), firstSize),
+                            asio::use_awaitable
+                        );
+                        m_lastSendMs.store(MonotonicNowMs(), std::memory_order_relaxed);
+
+                        co_await asio::async_write(
+                            *socket,
+                            asio::const_buffer(secondPkg->GetRawFrame(), secondSize),
+                            asio::use_awaitable
+                        );
+                        m_lastSendMs.store(MonotonicNowMs(), std::memory_order_relaxed);
+                    }
+                } else {
+                    // Single contiguous [header][body] write -> 1 TLS record, zero copy.
+                    co_await asio::async_write(
+                        *socket,
+                        asio::const_buffer(firstPkg->GetRawFrame(), firstSize),
+                        asio::use_awaitable
+                    );
+                    m_lastSendMs.store(MonotonicNowMs(), std::memory_order_relaxed);
                 }
             }
         }
@@ -389,14 +485,18 @@ asio::awaitable<void> PrimaryConnection::CoReceive(const uint64_t generation, co
 
         Debug::Log("PrimaryConnection: Starting CoReceive loop.");
 
-        while (m_connectionState.load() == ConnectionState::CONNECTED && generation == m_connectionGeneration.load()) {
+        while (m_connectionState.load(std::memory_order_acquire) == ConnectionState::CONNECTED &&
+               generation == m_connectionGeneration.load()) {
             asio::mutable_buffer headerMutableBuffer(headerBuffer.data(), headerBuffer.size());
             co_await asio::async_read(*socket, headerMutableBuffer, asio::use_awaitable);
 
             size_t offset = 0;
             header.Deserialize(headerBuffer, offset);
 
-            if (m_connectionState.load() != ConnectionState::CONNECTED || generation != m_connectionGeneration.load()) break;
+            if (m_connectionState.load(std::memory_order_acquire) != ConnectionState::CONNECTED ||
+                generation != m_connectionGeneration.load()) break;
+
+            m_lastReceiveMs.store(MonotonicNowMs(), std::memory_order_relaxed);
 
             if (header.size > MAX_PACKAGE_SIZE) {
                 Debug::LogError("Package over the limit {} bytes", header.size);
@@ -404,26 +504,32 @@ asio::awaitable<void> PrimaryConnection::CoReceive(const uint64_t generation, co
                 co_return;
             }
 
-            std::unique_ptr<Package<PC_PackageType>> package = std::make_unique<Package<PC_PackageType>>(header);
-            asio::mutable_buffer packageBuffer(package->GetRawBody(), header.size);
-
-            co_await asio::async_read(*socket, packageBuffer, asio::use_awaitable);
-
-            if (m_connectionState.load() != ConnectionState::CONNECTED || generation != m_connectionGeneration.load()) break;
-
-            if (header.type == static_cast<uint16_t>(PC_PackageType::HEARTBEAT)) {
-                m_heartbeatReceived.store(true);
+            if (header.type == static_cast<uint16_t>(PC_PackageType::HEARTBEAT) && header.size == 0) {
                 continue;
             }
 
-            m_inboundQueuedBytes += header.size;
-            if (m_inboundQueuedBytes.load() > MAX_INBOUND_QUEUED_BYTES) {
-                Debug::LogError("Queued packages size over the limit: {} bytes", m_inboundQueuedBytes.load());
+            std::unique_ptr<Package<PC_PackageType>> package = std::make_unique<Package<PC_PackageType>>(header);
+            if (header.size > 0) {
+                asio::mutable_buffer packageBuffer(package->GetRawBody(), header.size);
+                co_await asio::async_read(*socket, packageBuffer, asio::use_awaitable);
+                m_lastReceiveMs.store(MonotonicNowMs(), std::memory_order_relaxed);
+            }
+
+            if (m_connectionState.load(std::memory_order_acquire) != ConnectionState::CONNECTED ||
+                generation != m_connectionGeneration.load()) break;
+
+            if (header.type == static_cast<uint16_t>(PC_PackageType::HEARTBEAT)) {
+                continue;
+            }
+
+            const uint64_t queuedBytes = m_inboundQueuedBytes.fetch_add(header.size, std::memory_order_acq_rel) + header.size;
+            if (queuedBytes > MAX_INBOUND_QUEUED_BYTES) {
+                Debug::LogError("Queued packages size over the limit: {} bytes", queuedBytes);
                 Disconnect(std::make_error_code(std::errc::message_size));
                 co_return;
             }
 
-            m_packageIn.enqueue(std::move(package));
+            m_packageIn.enqueue(token, std::move(package));
             m_receiveFlag->Signal();
         }
     } catch (std::system_error& error) {
@@ -441,10 +547,20 @@ asio::awaitable<void> PrimaryConnection::CoSendHeartbeat(const uint64_t generati
     try {
         asio::steady_timer timer(m_context.get_executor());
 
-        while (m_connectionState.load() == ConnectionState::CONNECTED && generation == m_connectionGeneration.load()) {
-            Send(PC_PackageType::HEARTBEAT);
-            timer.expires_after(std::chrono::milliseconds(HEARTBEAT_INTERVAL));
+        while (m_connectionState.load(std::memory_order_acquire) == ConnectionState::CONNECTED &&
+               generation == m_connectionGeneration.load()) {
+            timer.expires_after(std::chrono::milliseconds(HEARTBEAT_IDLE_INTERVAL_MS));
             co_await timer.async_wait(asio::use_awaitable);
+
+            if (generation != m_connectionGeneration.load() ||
+                m_connectionState.load(std::memory_order_acquire) != ConnectionState::CONNECTED) {
+                co_return;
+            }
+
+            const int64_t idleMs = MonotonicNowMs() - m_lastSendMs.load(std::memory_order_relaxed);
+            if (idleMs >= HEARTBEAT_IDLE_INTERVAL_MS - 500) {
+                Send(PC_PackageType::HEARTBEAT);
+            }
         }
 
     } catch (std::system_error& error) {
@@ -462,17 +578,19 @@ asio::awaitable<void> PrimaryConnection::CoHeartbeatMonitor(const uint64_t gener
     try {
         asio::steady_timer timer(m_context.get_executor());
 
-        while (m_connectionState.load() == ConnectionState::CONNECTED && generation == m_connectionGeneration.load()) {
-            timer.expires_after(std::chrono::milliseconds(HEARTBEAT_MONITOR_INTERVAL));
+        while (m_connectionState.load(std::memory_order_acquire) == ConnectionState::CONNECTED &&
+               generation == m_connectionGeneration.load()) {
+            timer.expires_after(std::chrono::milliseconds(HEARTBEAT_CHECK_INTERVAL_MS));
             co_await timer.async_wait(asio::use_awaitable);
 
-            if (generation != m_connectionGeneration.load() || m_connectionState.load() != ConnectionState::CONNECTED) {
+            if (generation != m_connectionGeneration.load() ||
+                m_connectionState.load(std::memory_order_acquire) != ConnectionState::CONNECTED) {
                 co_return;
             }
 
-            const bool receivedHeartbeat = m_heartbeatReceived.exchange(false);
-            if (!receivedHeartbeat) {
-                Debug::LogWarning("PrimaryConnection: Heartbeat timeout (no heartbeat received for {} ms)", HEARTBEAT_MONITOR_INTERVAL);
+            const int64_t silentMs = MonotonicNowMs() - m_lastReceiveMs.load(std::memory_order_relaxed);
+            if (silentMs >= HEARTBEAT_TIMEOUT_MS) {
+                Debug::LogWarning("PrimaryConnection: Heartbeat timeout (no peer traffic for {} ms)", silentMs);
                 Disconnect(std::make_error_code(std::errc::timed_out));
                 co_return;
             }
@@ -480,7 +598,7 @@ asio::awaitable<void> PrimaryConnection::CoHeartbeatMonitor(const uint64_t gener
 
     } catch (std::system_error& error) {
         if (error.code() != asio::error::operation_aborted && error.code() != asio::error::eof) {
-            Debug::Log("PrimaryConnection: CoSendHeartbeat error: {}", error.what());
+            Debug::Log("PrimaryConnection: CoHeartbeatMonitor error: {}", error.what());
         }
         HandleAsioError(error.code());
         if (generation == m_connectionGeneration.load()) {
@@ -535,7 +653,8 @@ void PrimaryConnection::ClearQueuedPackages() {
     while (m_packageIn.try_dequeue(inboundToken, package)) {
     }
 
-    m_inboundQueuedBytes.store(0);
+    m_inboundQueuedBytes.store(0, std::memory_order_relaxed);
+    m_outboundQueuedBytes.store(0, std::memory_order_relaxed);
 }
 
 void PrimaryConnection::SaveCertificate(const InitialConnectionData& data) const {

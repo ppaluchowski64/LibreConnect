@@ -41,7 +41,7 @@ constexpr PackageSizeInt FILE_BUFFER_SIZE = 128 * 1024;
 constexpr uint32_t PACKAGES_WARN_THRESHOLD = 10000;
 constexpr uint32_t MAX_NUMBER_OF_VERIFICATION_TRIES = 5;
 
-const asio::ip::address_v4 DEVICE_DISCOVERY_MULTICAST_ADDRESS = asio::ip::make_address_v4("224.0.0.251");
+const asio::ip::address_v4 DEVICE_DISCOVERY_MULTICAST_ADDRESS = asio::ip::make_address_v4("239.255.76.67");
 constexpr uint16_t DEVICE_DISCOVERY_MULTICAST_PORT            = 5430;
 
 constexpr uint16_t DAEMON_SIGNAL_PORT = 5603;
@@ -121,6 +121,14 @@ inline void HandleAsioError(const std::error_code& ec)
     }
 
     Debug::LogError("Fatal connection error: {}", ec.message());
+}
+
+template <typename SocketT>
+inline void ConfigureLowLatencyTcpSocket(SocketT& socket) {
+    std::error_code ec;
+    socket.set_option(asio::ip::tcp::no_delay(true), ec);
+    ec.clear();
+    socket.set_option(asio::socket_base::keep_alive(true), ec);
 }
 
 inline asio::awaitable<void> CleanupSSLSocket(SSLSocket* socket) {

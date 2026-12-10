@@ -46,7 +46,7 @@ struct PackageHeader final {
     PackageSizeInt size{};
     uint8_t        flags{};
 
-    void Serialize(std::vector<uint8_t>& buffer, size_t& offset) const{
+    void Serialize(std::vector<uint8_t>& buffer, size_t& offset) const {
         SerializeObject(type, buffer, offset);
         SerializeObject(size, buffer, offset);
         SerializeObject(flags, buffer, offset);
@@ -73,15 +73,19 @@ struct fmt::formatter<PackageHeader> : fmt::ostream_formatter {};
 template <PackageTypeConcept T>
 class Package final {
 public:
-    Package() {
-        m_header = {0, 0};
-    }
+    static constexpr size_t HEADER_SIZE = PackageHeader::GetSerializedSize();
+
+    Package() : m_header{0, 0, 0}, m_readOffset(HEADER_SIZE) {}
 
     Package(const Package&) = delete;
     Package& operator=(const Package&) = delete;
 
-    Package(Package&& other) noexcept : m_buffer(std::move(other.m_buffer)), m_header(other.m_header), m_readOffset(other.m_readOffset) {
+    Package(Package&& other) noexcept
+        : m_buffer(std::move(other.m_buffer)),
+          m_header(other.m_header),
+          m_readOffset(other.m_readOffset) {
         other.m_buffer.clear();
+        other.m_readOffset = HEADER_SIZE;
     }
 
     Package& operator=(Package&& other) noexcept {
@@ -91,6 +95,7 @@ public:
             m_readOffset = other.m_readOffset;
 
             other.m_buffer.clear();
+            other.m_readOffset = HEADER_SIZE;
         }
 
         return *this;
@@ -98,8 +103,12 @@ public:
 
     ~Package() = default;
 
-    explicit Package(const PackageHeader& header) : m_header(header) {
-        m_buffer.resize(header.size);
+    // Allocates contiguous [header (7B)][body (header.size B)] frame without zero-filling twice.
+    explicit Package(const PackageHeader& header)
+        : m_buffer(HEADER_SIZE + header.size),
+          m_header(header),
+          m_readOffset(HEADER_SIZE) {
+        SyncHeaderToFrame();
     }
 
     NO_DISCARD PackageHeader& GetHeader() {
@@ -110,8 +119,38 @@ public:
         return m_header;
     }
 
+    void SetFlags(const uint8_t flags) {
+        m_header.flags = flags;
+        SyncHeaderToFrame();
+    }
+
+    void SyncHeaderToFrame() {
+        if (m_buffer.size() < HEADER_SIZE) {
+            m_buffer.resize(HEADER_SIZE);
+        }
+        size_t offset = 0;
+        m_header.Serialize(m_buffer, offset);
+    }
+
     NO_DISCARD uint8_t* GetRawBody() {
+        return m_buffer.data() + HEADER_SIZE;
+    }
+
+    NO_DISCARD const uint8_t* GetRawBody() const {
+        return m_buffer.data() + HEADER_SIZE;
+    }
+
+    NO_DISCARD const uint8_t* GetRawFrame() const {
         return m_buffer.data();
+    }
+
+    NO_DISCARD size_t GetFrameSize() const {
+        return m_buffer.size();
+    }
+
+    NO_DISCARD std::vector<uint8_t> TakeFrame() {
+        SyncHeaderToFrame();
+        return std::move(m_buffer);
     }
 
     template <Serializable T0>
@@ -137,7 +176,7 @@ public:
     }
 
     template <Serializable... Args>
-    static Package Create(T type, Args... args) {
+    static Package Create(T type, const Args&... args) {
         PackageHeader header {
             static_cast<PackageTypeInt>(type),
             0,
@@ -146,14 +185,14 @@ public:
 
         (CalculateElementSize(args, header), ...);
         Package newPackage(header);
-        size_t offset = 0;
+        size_t offset = HEADER_SIZE;
         (InsertElementToBody(args, newPackage, offset), ...);
 
         return newPackage;
     }
 
     template <Serializable... Args>
-    static std::unique_ptr<Package> CreateUnique(T type, Args... args) {
+    static std::unique_ptr<Package> CreateUnique(T type, const Args&... args) {
         PackageHeader header {
             static_cast<PackageTypeInt>(type),
             0,
@@ -162,17 +201,31 @@ public:
 
         (CalculateElementSize(args, header), ...);
         std::unique_ptr<Package> newPackage = std::make_unique<Package>(header);
-        size_t offset = 0;
+        size_t offset = HEADER_SIZE;
         (InsertElementToBody(args, *newPackage, offset), ...);
 
         return newPackage;
     }
 
+    template <Serializable... Args>
+    static std::unique_ptr<Package> CreateUniqueWithFlags(T type, const uint8_t flags, const Args&... args) {
+        PackageHeader header {
+            static_cast<PackageTypeInt>(type),
+            0,
+            flags
+        };
 
+        (CalculateElementSize(args, header), ...);
+        std::unique_ptr<Package> newPackage = std::make_unique<Package>(header);
+        size_t offset = HEADER_SIZE;
+        (InsertElementToBody(args, *newPackage, offset), ...);
+
+        return newPackage;
+    }
 
 private:
     template <Serializable T0>
-    static void InsertElementToBody(T0& arg, Package& package, size_t& offset) {
+    static void InsertElementToBody(const T0& arg, Package& package, size_t& offset) {
         if constexpr (Packable<T0>) {
             arg.Serialize(package.m_buffer, offset);
         } else {
@@ -183,16 +236,15 @@ private:
     template <Serializable T0>
     static void CalculateElementSize(const T0& arg, PackageHeader& header) {
         if constexpr (Packable<T0>) {
-            header.size += arg.GetSerializedSize();
+            header.size += static_cast<PackageSizeInt>(arg.GetSerializedSize());
         } else {
-            header.size += GetObjectSerializedSize(arg);
+            header.size += static_cast<PackageSizeInt>(GetObjectSerializedSize(arg));
         }
     }
 
     std::vector<uint8_t> m_buffer;
     PackageHeader        m_header{};
-    size_t               m_readOffset{0};
-
+    size_t               m_readOffset{HEADER_SIZE};
 };
 
 #endif //PACKAGE_H

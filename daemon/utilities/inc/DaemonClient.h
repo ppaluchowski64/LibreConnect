@@ -25,23 +25,16 @@ public:
 
 private:
     template <Serializable... Args>
-    void Send(DaemonPackage type, Args... args) {
+    void Send(DaemonPackage type, const Args&... args) {
         auto package = Package<DaemonPackage>::Create(type, args...);
-        PackageHeader header = package.GetHeader();
-
-        auto buffer = std::make_shared<std::vector<uint8_t>>(PackageHeader::GetSerializedSize() + header.size);
-        size_t offset = 0;
-        header.Serialize(*buffer, offset);
-        if (header.size > 0) {
-            std::memcpy(buffer->data() + offset, package.GetRawBody(), header.size);
-        }
+        auto buffer = std::make_shared<std::vector<uint8_t>>(package.TakeFrame());
         const std::shared_ptr<DaemonClient> self = shared_from_this();
-        asio::post(m_socket.get_executor(), [self, buffer]() {
+        asio::post(m_socket.get_executor(), [self, buffer = std::move(buffer)]() mutable {
             if (!self->m_connected.load()) {
                 return;
             }
             const bool writing = !self->m_writes.empty();
-            self->m_writes.push_back(buffer);
+            self->m_writes.push_back(std::move(buffer));
             if (!writing) {
                 self->WriteNext();
             }

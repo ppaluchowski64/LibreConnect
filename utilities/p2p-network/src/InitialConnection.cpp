@@ -184,6 +184,7 @@ asio::awaitable<void> InitialConnection::CoConnect(TCPEndpoint endpoint, const I
         m_socket = TCPSocket(m_context, endpoint.protocol());
 
         co_await asio::async_connect(m_socket, std::initializer_list<TCPEndpoint>({endpoint}), asio::use_awaitable);
+        ConfigureLowLatencyTcpSocket(m_socket);
         Debug::Log("InitialConnection: Successfully connected to {}:{}",  m_socket.remote_endpoint().address().to_string(), m_socket.remote_endpoint().port());
 
         m_connectionState = ConnectionState::CONNECTED;
@@ -236,6 +237,7 @@ asio::awaitable<void> InitialConnection::CoSeek(TCPEndpoint endpoint, std::funct
         ConnectionManager::SetSeekingEndpoint(acceptor->local_endpoint());
 
         co_await acceptor->async_accept(m_socket, asio::use_awaitable);
+        ConfigureLowLatencyTcpSocket(m_socket);
         Debug::Log("InitialConnection: Accepted connection from {}:{}",  m_socket.remote_endpoint().address().to_string(), m_socket.remote_endpoint().port());
 
         TCPEndpoint acceptorEndpoint = acceptor->local_endpoint();
@@ -342,21 +344,11 @@ asio::awaitable<void> InitialConnection::CoSend() {
                 const std::unique_ptr<Package<InitialConnectionPackageType>> package = std::move(m_packagesOut.front());
                 m_packagesOut.pop_front();
 
-                PackageHeader& header = package->GetHeader();
-
+                const PackageHeader header = package->GetHeaderCopy();
                 Debug::Log("InitialConnection: [OUT] Type: {} Size: {} bytes", magic_enum::enum_name(static_cast<InitialConnectionPackageType>(header.type)), header.size);
 
-                std::vector<uint8_t> headerBuffer(PackageHeader::GetSerializedSize());
-                size_t offset = 0;
-                header.Serialize(headerBuffer, offset);
-
-                std::vector<asio::const_buffer> constBuffers {
-                    asio::const_buffer(headerBuffer.data(), headerBuffer.size()),
-                    asio::const_buffer(package->GetRawBody(), header.size)
-                };
-
                 m_sendInFlight = true;
-                co_await asio::async_write(m_socket, constBuffers, asio::use_awaitable);
+                co_await asio::async_write(m_socket, asio::const_buffer(package->GetRawFrame(), package->GetFrameSize()), asio::use_awaitable);
                 m_sendInFlight = false;
             }
 
@@ -405,9 +397,10 @@ asio::awaitable<void> InitialConnection::CoReceive() {
             }
 
             const std::unique_ptr<Package<InitialConnectionPackageType>> package = std::make_unique<Package<InitialConnectionPackageType>>(header);
-            asio::mutable_buffer packageBuffer(package->GetRawBody(), header.size);
-
-            co_await asio::async_read(m_socket, packageBuffer, asio::use_awaitable);
+            if (header.size > 0) {
+                asio::mutable_buffer packageBuffer(package->GetRawBody(), header.size);
+                co_await asio::async_read(m_socket, packageBuffer, asio::use_awaitable);
+            }
             if (m_connectionState != ConnectionState::CONNECTED) break;
 
             if (header.type == static_cast<uint16_t>(InitialConnectionPackageType::DEVICE_DATA_FOR_CONNECTION)) {
