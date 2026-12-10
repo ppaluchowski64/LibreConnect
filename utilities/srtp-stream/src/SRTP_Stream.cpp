@@ -4,28 +4,21 @@
 #include <asio/awaitable.hpp>
 #include <asio.hpp>
 #include <openssl/rand.h>
-#include <array>
 #include <algorithm>
-#include <unordered_map>
-#include <asio/experimental/awaitable_operators.hpp>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
 
 namespace SRTP {
 
-    static std::atomic<bool> g_isStrpInited{false};
-    static constexpr size_t MAX_PAYLOAD_SIZE = 1350;
+    static std::atomic<bool> g_isSrtpInited{false};
     static constexpr size_t SOCKET_BUFFER_SIZE = 4 * 1024 * 1024;
+    static constexpr size_t PACING_BURST_PACKETS = 6;
+    static constexpr auto PACING_DELAY = std::chrono::microseconds(150);
     static std::atomic<uint32_t> g_unprotectFailCount{0};
     static std::atomic<uint32_t> g_protectFailCount{0};
     static std::atomic<uint64_t> g_rtpReceivedCount{0};
-
-    static asio::awaitable<bool> AsyncSendNoThrow(UDPSocket& socket, const void* data, const size_t size) {
-        std::error_code ec;
-        co_await socket.async_send(
-            asio::const_buffer(data, size),
-            asio::redirect_error(asio::use_awaitable, ec)
-        );
-        co_return !ec;
-    }
 
     static bool SendNoThrow(UDPSocket& socket, const void* data, const size_t size) {
         std::error_code ec;
@@ -41,11 +34,18 @@ namespace SRTP {
         return static_cast<uint8_t>((firstByte >> 1) & 0x3F);
     }
 
-    static bool BuildChunkFromRtpPayload(
+    static bool SeqBefore(const uint16_t a, const uint16_t b) {
+        return static_cast<int16_t>(a - b) < 0;
+    }
+
+    static bool AppendRtpPayloadToBuffer(
         const VideoCodec codec,
         const uint8_t* rtpPayload,
         const size_t rtpPayloadLen,
-        std::vector<uint8_t>& chunk
+        uint8_t* dst,
+        const size_t dstCap,
+        uint16_t& outLen,
+        bool& outIsStart
     ) {
         static constexpr uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
         if (!rtpPayload || rtpPayloadLen == 0) {
@@ -65,20 +65,36 @@ namespace SRTP {
                 const uint8_t fuHeader = rtpPayload[2];
                 const bool isStart = (fuHeader & 0x80) != 0;
                 const uint8_t originalNalType = fuHeader & 0x3F;
+                outIsStart = isStart;
 
-                if (isStart) {
-                    chunk.insert(chunk.end(), kStartCode, kStartCode + sizeof(kStartCode));
-                    const uint8_t reconstructedHeader0 = static_cast<uint8_t>((fuIndicator0 & 0x81) | (originalNalType << 1));
-                    chunk.push_back(reconstructedHeader0);
-                    chunk.push_back(fuIndicator1);
+                size_t written = 0;
+                const size_t payloadPartLen = rtpPayloadLen - 3;
+                const size_t needed = (isStart ? (sizeof(kStartCode) + 2) : 0) + payloadPartLen;
+                if (needed > dstCap) {
+                    return false;
                 }
 
-                chunk.insert(chunk.end(), rtpPayload + 3, rtpPayload + rtpPayloadLen);
+                if (isStart) {
+                    std::memcpy(dst, kStartCode, sizeof(kStartCode));
+                    written += sizeof(kStartCode);
+                    dst[written++] = static_cast<uint8_t>((fuIndicator0 & 0x81) | (originalNalType << 1));
+                    dst[written++] = fuIndicator1;
+                }
+
+                std::memcpy(dst + written, rtpPayload + 3, payloadPartLen);
+                written += payloadPartLen;
+                outLen = static_cast<uint16_t>(written);
                 return true;
             }
 
-            chunk.insert(chunk.end(), kStartCode, kStartCode + sizeof(kStartCode));
-            chunk.insert(chunk.end(), rtpPayload, rtpPayload + rtpPayloadLen);
+            outIsStart = true;
+            const size_t needed = sizeof(kStartCode) + rtpPayloadLen;
+            if (needed > dstCap) {
+                return false;
+            }
+            std::memcpy(dst, kStartCode, sizeof(kStartCode));
+            std::memcpy(dst + sizeof(kStartCode), rtpPayload, rtpPayloadLen);
+            outLen = static_cast<uint16_t>(needed);
             return true;
         }
 
@@ -90,19 +106,111 @@ namespace SRTP {
 
             const uint8_t fuHeader = rtpPayload[1];
             const bool isStart = (fuHeader & 0x80) != 0;
+            outIsStart = isStart;
 
-            if (isStart) {
-                chunk.insert(chunk.end(), kStartCode, kStartCode + sizeof(kStartCode));
-                const uint8_t reconstructedNalHeader = static_cast<uint8_t>((firstByte & 0xE0) | (fuHeader & 0x1F));
-                chunk.push_back(reconstructedNalHeader);
+            size_t written = 0;
+            const size_t payloadPartLen = rtpPayloadLen - 2;
+            const size_t needed = (isStart ? (sizeof(kStartCode) + 1) : 0) + payloadPartLen;
+            if (needed > dstCap) {
+                return false;
             }
 
-            chunk.insert(chunk.end(), rtpPayload + 2, rtpPayload + rtpPayloadLen);
+            if (isStart) {
+                std::memcpy(dst, kStartCode, sizeof(kStartCode));
+                written += sizeof(kStartCode);
+                dst[written++] = static_cast<uint8_t>((firstByte & 0xE0) | (fuHeader & 0x1F));
+            }
+
+            std::memcpy(dst + written, rtpPayload + 2, payloadPartLen);
+            written += payloadPartLen;
+            outLen = static_cast<uint16_t>(written);
             return true;
         }
 
-        chunk.insert(chunk.end(), kStartCode, kStartCode + sizeof(kStartCode));
-        chunk.insert(chunk.end(), rtpPayload, rtpPayload + rtpPayloadLen);
+        outIsStart = true;
+        const size_t needed = sizeof(kStartCode) + rtpPayloadLen;
+        if (needed > dstCap) {
+            return false;
+        }
+        std::memcpy(dst, kStartCode, sizeof(kStartCode));
+        std::memcpy(dst + sizeof(kStartCode), rtpPayload, rtpPayloadLen);
+        outLen = static_cast<uint16_t>(needed);
+        return true;
+    }
+
+    static bool AppendRtpPayloadDirect(
+        const VideoCodec codec,
+        const uint8_t* rtpPayload,
+        const size_t rtpPayloadLen,
+        std::vector<uint8_t>& outPayload,
+        bool& outIsStart
+    ) {
+        static constexpr uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
+        if (!rtpPayload || rtpPayloadLen == 0) {
+            return false;
+        }
+
+        const uint8_t firstByte = rtpPayload[0];
+        if (codec == VideoCodec::H265) {
+            const uint8_t nalType = H265NalType(firstByte);
+            if (nalType == 49) {
+                if (rtpPayloadLen < 3) {
+                    return false;
+                }
+
+                const uint8_t fuIndicator0 = rtpPayload[0];
+                const uint8_t fuIndicator1 = rtpPayload[1];
+                const uint8_t fuHeader = rtpPayload[2];
+                const bool isStart = (fuHeader & 0x80) != 0;
+                const uint8_t originalNalType = fuHeader & 0x3F;
+                outIsStart = isStart;
+
+                if (outPayload.empty() && !isStart) {
+                    return false;
+                }
+
+                if (isStart) {
+                    outPayload.insert(outPayload.end(), kStartCode, kStartCode + sizeof(kStartCode));
+                    outPayload.push_back(static_cast<uint8_t>((fuIndicator0 & 0x81) | (originalNalType << 1)));
+                    outPayload.push_back(fuIndicator1);
+                }
+
+                outPayload.insert(outPayload.end(), rtpPayload + 3, rtpPayload + rtpPayloadLen);
+                return true;
+            }
+
+            outIsStart = true;
+            outPayload.insert(outPayload.end(), kStartCode, kStartCode + sizeof(kStartCode));
+            outPayload.insert(outPayload.end(), rtpPayload, rtpPayload + rtpPayloadLen);
+            return true;
+        }
+
+        const uint8_t nalType = H264NalType(firstByte);
+        if (nalType == 28) {
+            if (rtpPayloadLen < 2) {
+                return false;
+            }
+
+            const uint8_t fuHeader = rtpPayload[1];
+            const bool isStart = (fuHeader & 0x80) != 0;
+            outIsStart = isStart;
+
+            if (outPayload.empty() && !isStart) {
+                return false;
+            }
+
+            if (isStart) {
+                outPayload.insert(outPayload.end(), kStartCode, kStartCode + sizeof(kStartCode));
+                outPayload.push_back(static_cast<uint8_t>((firstByte & 0xE0) | (fuHeader & 0x1F)));
+            }
+
+            outPayload.insert(outPayload.end(), rtpPayload + 2, rtpPayload + rtpPayloadLen);
+            return true;
+        }
+
+        outIsStart = true;
+        outPayload.insert(outPayload.end(), kStartCode, kStartCode + sizeof(kStartCode));
+        outPayload.insert(outPayload.end(), rtpPayload, rtpPayload + rtpPayloadLen);
         return true;
     }
 
@@ -114,28 +222,44 @@ namespace SRTP {
         const VideoCodec codec
     ) : m_socket(context),
         m_context(context),
-        m_sendSession(nullptr),
-        m_recvSession(nullptr),
-        m_localSSRC(0),
-        m_remoteSSRC(0),
-        m_stopReceivingSignal(m_context.get_executor()),
         m_videoCodec(codec) {
 
         if (framerate == 0) {
             framerate = 30;
         }
 
-        m_timestampInc = 90000 / framerate;
+        // Audio streams pass sample rate (e.g. 48000 Hz) for 20ms packets (960 samples/frame);
+        // video streams pass FPS (e.g. 30/60) on a 90 kHz RTP clock.
+        if (framerate >= 1000) {
+            m_timestampInc = framerate / 50;
+        } else {
+            m_timestampInc = 90000 / framerate;
+        }
 
-        if (!g_isStrpInited.exchange(true)) {
+        if (RAND_bytes(reinterpret_cast<unsigned char*>(&m_localSSRC), sizeof(m_localSSRC)) != 1 || m_localSSRC == 0) {
+            m_localSSRC = 0x4C435254;
+        }
+
+        if (!g_isSrtpInited.exchange(true)) {
             if (srtp_init() != srtp_err_status_ok) {
                 Debug::LogError("SRTP init failed");
             }
         }
 
-        m_sendSession = CreateSrtpSession(localKey, 3345, ssrc_any_outbound);
-        m_recvSession = CreateSrtpSession(remoteKey, 3345, ssrc_any_inbound);
-        m_buffer.resize(1500);
+        m_sendSession = CreateSrtpSession(localKey, m_localSSRC, ssrc_any_outbound);
+        m_recvSession = CreateSrtpSession(remoteKey, 0, ssrc_any_inbound);
+    }
+
+    Stream::~Stream() {
+        Close();
+        if (m_sendSession != nullptr) {
+            srtp_dealloc(m_sendSession);
+            m_sendSession = nullptr;
+        }
+        if (m_recvSession != nullptr) {
+            srtp_dealloc(m_recvSession);
+            m_recvSession = nullptr;
+        }
     }
 
     void Stream::Bind(const UDPEndpoint& endpoint) {
@@ -148,12 +272,7 @@ namespace SRTP {
     }
 
     void Stream::Bind(UDPEndpoint&& endpoint) {
-        if (!m_socket.is_open()) {
-            m_socket.open(endpoint.protocol());
-        }
-        ConfigureSocketBuffers();
-        m_socket.connect(endpoint);
-        Debug::Log("SRTP bind: {}:{}", endpoint.address().to_string(), endpoint.port());
+        Bind(static_cast<const UDPEndpoint&>(endpoint));
     }
 
     UDPEndpoint Stream::Bind() {
@@ -166,150 +285,249 @@ namespace SRTP {
     }
 
     void Stream::Close() {
+        m_stopReceiving.store(true, std::memory_order_release);
         std::error_code ec;
-        m_socket.cancel(ec);
-        m_socket.close(ec);
+        if (m_socket.is_open()) {
+            m_socket.cancel(ec);
+            ec.clear();
+            m_socket.close(ec);
+        }
+    }
+
+    void Stream::ResetReassemblyState() {
+        m_frameActive = false;
+        m_markerSeen = false;
+        m_startSeen = false;
+        m_bufferedCount = 0;
+        if (m_reorderRing) {
+            for (ReorderSlot& slot : *m_reorderRing) {
+                slot.occupied = false;
+            }
+        }
+    }
+
+    bool Stream::ProcessVideoPacket(const uint8_t* packetData, int length, std::vector<uint8_t>& outPayload) {
+        if (!m_recvSession) {
+            return false;
+        }
+
+        if (srtp_unprotect(m_recvSession, const_cast<uint8_t*>(packetData), &length) != srtp_err_status_ok) {
+            m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
+            if ((++g_unprotectFailCount % 100) == 1) {
+                Debug::LogWarning("SRTP unprotect failed (count={})", g_unprotectFailCount.load());
+            }
+            return false;
+        }
+
+        if (length <= static_cast<int>(sizeof(Header))) {
+            return false;
+        }
+
+        const Header* header = reinterpret_cast<const Header*>(packetData);
+        const bool frameComplete = (header->m_pt & 0x80) != 0;
+        const uint16_t seq = boost::endian::big_to_native(header->seq);
+        const uint32_t timestamp = boost::endian::big_to_native(header->timestamp);
+        g_rtpReceivedCount.fetch_add(1, std::memory_order_relaxed);
+
+        const uint8_t* rtpPayload = packetData + sizeof(Header);
+        const size_t rtpPayloadLen = static_cast<size_t>(length) - sizeof(Header);
+        if (rtpPayloadLen == 0) {
+            return false;
+        }
+
+        // Handle new frame timestamp
+        if (!m_frameActive || timestamp != m_frameTimestamp) {
+            if (m_frameActive) {
+                // Ignore stale packets from an already-completed or older timestamp
+                if (static_cast<int32_t>(timestamp - m_frameTimestamp) < 0) {
+                    return false;
+                }
+                m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
+            }
+            ResetReassemblyState();
+            outPayload.clear();
+            m_frameActive = true;
+            m_frameTimestamp = timestamp;
+            m_expectedSeq = seq;
+        }
+
+        // Fast path: in-order packet with no buffered out-of-order packets
+        if (m_bufferedCount == 0 && seq == m_expectedSeq) {
+            bool isStart = false;
+            if (outPayload.empty()) {
+                // Check if this packet starts a NAL; if not, it could be an out-of-order second fragment
+                // arriving before packet 0! Buffer it instead of dropping the whole frame immediately.
+                const uint8_t firstByte = rtpPayload[0];
+                bool packetIsStart = true;
+                if (m_videoCodec == VideoCodec::H265 && H265NalType(firstByte) == 49 && rtpPayloadLen >= 3) {
+                    packetIsStart = (rtpPayload[2] & 0x80) != 0;
+                } else if (m_videoCodec == VideoCodec::H264 && H264NalType(firstByte) == 28 && rtpPayloadLen >= 2) {
+                    packetIsStart = (rtpPayload[1] & 0x80) != 0;
+                }
+
+                if (packetIsStart) {
+                    if (!AppendRtpPayloadDirect(m_videoCodec, rtpPayload, rtpPayloadLen, outPayload, isStart)) {
+                        m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
+                        ResetReassemblyState();
+                        outPayload.clear();
+                        return false;
+                    }
+                    m_startSeen = true;
+                    if (frameComplete) {
+                        ResetReassemblyState();
+                        return true;
+                    }
+                    m_expectedSeq = static_cast<uint16_t>(seq + 1);
+                    return false;
+                }
+                // Fall through to reorder ring so an earlier start packet can arrive!
+            } else {
+                if (!AppendRtpPayloadDirect(m_videoCodec, rtpPayload, rtpPayloadLen, outPayload, isStart)) {
+                    m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
+                    ResetReassemblyState();
+                    outPayload.clear();
+                    return false;
+                }
+                if (frameComplete) {
+                    ResetReassemblyState();
+                    return true;
+                }
+                m_expectedSeq = static_cast<uint16_t>(seq + 1);
+                return false;
+            }
+        }
+
+        // Out-of-order path: lazily allocate fixed 256-slot ring once per Stream lifetime (zero per-packet heap allocs)
+        if (!m_reorderRing) {
+            m_reorderRing = std::make_unique<std::array<ReorderSlot, REORDER_RING_SIZE>>();
+        }
+
+        const size_t slotIdx = seq & (REORDER_RING_SIZE - 1);
+        ReorderSlot& slot = (*m_reorderRing)[slotIdx];
+
+        if (slot.occupied && slot.seq != seq) {
+            // Ring overflow -> loss
+            m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
+            ResetReassemblyState();
+            outPayload.clear();
+            return false;
+        }
+
+        if (!slot.occupied) {
+            uint16_t chunkLen = 0;
+            bool isStart = false;
+            if (!AppendRtpPayloadToBuffer(m_videoCodec, rtpPayload, rtpPayloadLen, slot.data.data(), slot.data.size(), chunkLen, isStart)) {
+                m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
+                ResetReassemblyState();
+                outPayload.clear();
+                return false;
+            }
+            slot.occupied = true;
+            slot.seq = seq;
+            slot.timestamp = timestamp;
+            slot.marker = frameComplete;
+            slot.isStart = isStart;
+            slot.length = chunkLen;
+            ++m_bufferedCount;
+
+            if (isStart && outPayload.empty() && (!m_startSeen || SeqBefore(seq, m_expectedSeq))) {
+                m_expectedSeq = seq;
+                m_startSeen = true;
+            }
+        }
+
+        if (frameComplete) {
+            m_markerSeen = true;
+            m_markerSeq = seq;
+        }
+
+        if (!m_startSeen && outPayload.empty()) {
+            // Still waiting for the start-of-NAL packet to arrive out of order
+            if (m_bufferedCount > 32) {
+                m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
+                ResetReassemblyState();
+                outPayload.clear();
+            }
+            return false;
+        }
+
+        // Drain contiguous packets from the ring
+        while (true) {
+            ReorderSlot& nextSlot = (*m_reorderRing)[m_expectedSeq & (REORDER_RING_SIZE - 1)];
+            if (!nextSlot.occupied || nextSlot.seq != m_expectedSeq || nextSlot.timestamp != m_frameTimestamp) {
+                break;
+            }
+
+            if (outPayload.empty() && !nextSlot.isStart) {
+                m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
+                ResetReassemblyState();
+                outPayload.clear();
+                return false;
+            }
+
+            outPayload.insert(outPayload.end(), nextSlot.data.data(), nextSlot.data.data() + nextSlot.length);
+            const bool wasMarker = nextSlot.marker;
+            nextSlot.occupied = false;
+            --m_bufferedCount;
+
+            if ((m_markerSeen && m_expectedSeq == m_markerSeq) || wasMarker) {
+                ResetReassemblyState();
+                return true;
+            }
+            m_expectedSeq = static_cast<uint16_t>(m_expectedSeq + 1);
+        }
+
+        return false;
     }
 
     void Stream::Receive(std::vector<uint8_t>& payload) {
         payload.clear();
-        bool frameActive = false;
-        bool markerSeen = false;
-        uint16_t expectedSeq = 0;
-        uint16_t markerSeq = 0;
-        uint32_t frameTimestamp = 0;
-        static constexpr uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
-        std::unordered_map<uint16_t, std::vector<uint8_t>> pendingPayloads;
-        static constexpr size_t MAX_REORDERED_PACKETS = 2048;
+        ResetReassemblyState();
 
         while (true) {
-            int length = m_socket.receive(asio::mutable_buffer(m_buffer.data(), m_buffer.size()));
-
-            if (srtp_unprotect(m_recvSession, m_buffer.data(), &length) != srtp_err_status_ok) {
-                m_receiveLossSignal.fetch_add(1);
-                if ((++g_unprotectFailCount % 100) == 1) {
-                    Debug::LogWarning("SRTP unprotect failed (count={})", g_unprotectFailCount.load());
-                }
-                continue;
-            }
-
-            if (length <= sizeof(Header)) continue;
-
-            const Header* header = reinterpret_cast<Header*>(m_buffer.data());
-            const bool frameComplete = (header->m_pt & 0x80) != 0;
-            const uint16_t seq = boost::endian::big_to_native(header->seq);
-            const uint32_t timestamp = boost::endian::big_to_native(header->timestamp);
-            g_rtpReceivedCount.fetch_add(1);
-
-            const uint8_t* rtpPayload = m_buffer.data() + sizeof(Header);
-            const size_t rtpPayloadLen = length - sizeof(Header);
-            if (rtpPayloadLen == 0) continue;
-
-            if (!frameActive || timestamp != frameTimestamp) {
-                if (frameActive) {
-                    m_receiveLossSignal.fetch_add(1);
-                }
-                frameActive = true;
-                markerSeen = false;
+            std::error_code ec;
+            const size_t received = m_socket.receive(asio::buffer(m_recvBuffer), 0, ec);
+            if (ec) {
                 payload.clear();
-                pendingPayloads.clear();
-                frameTimestamp = timestamp;
-                expectedSeq = seq;
+                return;
             }
 
-            std::vector<uint8_t> chunk;
-
-            if (!BuildChunkFromRtpPayload(m_videoCodec, rtpPayload, rtpPayloadLen, chunk)) {
-                m_receiveLossSignal.fetch_add(1);
-                payload.clear();
-                pendingPayloads.clear();
-                frameActive = false;
-                markerSeen = false;
-                continue;
-            }
-
-            pendingPayloads.try_emplace(seq, std::move(chunk));
-            if (frameComplete) {
-                markerSeen = true;
-                markerSeq = seq;
-            }
-
-            if (pendingPayloads.size() > MAX_REORDERED_PACKETS) {
-                m_receiveLossSignal.fetch_add(1);
-                payload.clear();
-                pendingPayloads.clear();
-                frameActive = false;
-                markerSeen = false;
-                continue;
-            }
-
-            bool dropFrame = false;
-            while (true) {
-                auto it = pendingPayloads.find(expectedSeq);
-                if (it == pendingPayloads.end()) break;
-
-                const std::vector<uint8_t>& orderedChunk = it->second;
-                if (payload.empty()) {
-                    if (orderedChunk.size() < sizeof(kStartCode) ||
-                        !std::equal(kStartCode, kStartCode + sizeof(kStartCode), orderedChunk.begin())) {
-                        m_receiveLossSignal.fetch_add(1);
-                        payload.clear();
-                        pendingPayloads.clear();
-                        frameActive = false;
-                        markerSeen = false;
-                        dropFrame = true;
-                        break;
-                    }
-                }
-
-                payload.insert(payload.end(), orderedChunk.begin(), orderedChunk.end());
-                pendingPayloads.erase(it);
-
-                if (markerSeen && expectedSeq == markerSeq) {
-                    return;
-                }
-                expectedSeq = static_cast<uint16_t>(expectedSeq + 1);
-            }
-
-            if (dropFrame) {
-                continue;
+            if (ProcessVideoPacket(m_recvBuffer.data(), static_cast<int>(received), payload)) {
+                return;
             }
         }
     }
 
     void Stream::Send(const std::vector<uint8_t>& payloadData) {
-        const uint64_t size = payloadData.size();
-        const uint8_t* payload = payloadData.data();
+        Send(payloadData.data(), payloadData.size());
+    }
 
-        if (size == 0) return;
+    void Stream::Send(const uint8_t* payload, const size_t size) {
+        if (!payload || size == 0 || !m_sendSession) return;
         const uint32_t currentTimestamp = m_timestamp.fetch_add(m_timestampInc);
 
         if (size <= MAX_PAYLOAD_SIZE) {
-            Header header;
-            BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), true);
+            BuildRtpHeader(m_sendBuffer.data(), currentTimestamp, m_sequence.fetch_add(1), true);
+            std::memcpy(m_sendBuffer.data() + sizeof(Header), payload, size);
 
-            m_buffer.resize(sizeof(Header) + size + 16, 0);
-            std::memcpy(m_buffer.data(), &header, sizeof(Header));
-            std::memcpy(m_buffer.data() + sizeof(Header), payload, size);
-
-            int length = sizeof(Header) + size;
-            if (srtp_protect(m_sendSession, m_buffer.data(), &length) != srtp_err_status_ok) {
+            int length = static_cast<int>(sizeof(Header) + size);
+            if (srtp_protect(m_sendSession, m_sendBuffer.data(), &length) != srtp_err_status_ok) {
                 if ((++g_protectFailCount % 100) == 1) {
                     Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
                 }
                 return;
             }
-            m_socket.send(asio::const_buffer(m_buffer.data(), length));
+            SendNoThrow(m_socket, m_sendBuffer.data(), static_cast<size_t>(length));
         } else {
             const uint8_t nalHeader = payload[0];
-            const uint8_t fuIndicator = (nalHeader & 0xE0) | 28;
-            const uint8_t nalType = nalHeader & 0x1F;
+            const uint8_t fuIndicator = static_cast<uint8_t>((nalHeader & 0xE0) | 28);
+            const uint8_t nalType = H264NalType(nalHeader);
 
             const uint8_t* dataPtr = payload + 1;
             size_t remaining = size - 1;
 
             while (remaining > 0) {
-                size_t fragmentSize = std::min(remaining, MAX_PAYLOAD_SIZE);
+                const size_t fragmentSize = std::min(remaining, MAX_PAYLOAD_SIZE);
                 const bool isFirst = (dataPtr == payload + 1);
                 const bool isLast = (remaining <= MAX_PAYLOAD_SIZE);
 
@@ -317,76 +535,22 @@ namespace SRTP {
                 if (isFirst) fuHeader |= 0x80;
                 if (isLast)  fuHeader |= 0x40;
 
-                Header header;
-                BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), isLast);
+                BuildRtpHeader(m_sendBuffer.data(), currentTimestamp, m_sequence.fetch_add(1), isLast);
+                m_sendBuffer[sizeof(Header)] = fuIndicator;
+                m_sendBuffer[sizeof(Header) + 1] = fuHeader;
+                std::memcpy(m_sendBuffer.data() + sizeof(Header) + 2, dataPtr, fragmentSize);
 
-                m_buffer.resize(sizeof(Header) + 2 + fragmentSize + 16, 0);
-                std::memcpy(m_buffer.data(), &header, sizeof(Header));
-                m_buffer[sizeof(Header)] = fuIndicator;
-                m_buffer[sizeof(Header) + 1] = fuHeader;
-                std::memcpy(m_buffer.data() + sizeof(Header) + 2, dataPtr, fragmentSize);
-
-                int length = sizeof(Header) + 2 + fragmentSize;
-                if (srtp_protect(m_sendSession, m_buffer.data(), &length) != srtp_err_status_ok) {
+                int length = static_cast<int>(sizeof(Header) + 2 + fragmentSize);
+                if (srtp_protect(m_sendSession, m_sendBuffer.data(), &length) != srtp_err_status_ok) {
                     if ((++g_protectFailCount % 100) == 1) {
                         Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
                     }
                     return;
                 }
 
-                m_socket.send(asio::const_buffer(m_buffer.data(), length));
-
-                dataPtr += fragmentSize;
-                remaining -= fragmentSize;
-            }
-        }
-    }
-
-    void Stream::Send(const uint8_t* payload, const size_t size) {
-        if (size == 0) return;
-        const uint32_t currentTimestamp = m_timestamp.fetch_add(m_timestampInc);
-
-        if (size <= MAX_PAYLOAD_SIZE) {
-            Header header;
-            BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), true);
-
-            m_buffer.resize(sizeof(Header) + size + 16, 0);
-            std::memcpy(m_buffer.data(), &header, sizeof(Header));
-            std::memcpy(m_buffer.data() + sizeof(Header), payload, size);
-
-            int length = sizeof(Header) + size;
-            srtp_protect(m_sendSession, m_buffer.data(), &length);
-            m_socket.send(asio::const_buffer(m_buffer.data(), length));
-        } else {
-            const uint8_t nalHeader = payload[0];
-            const uint8_t fuIndicator = (nalHeader & 0xE0) | 28;
-            const uint8_t nalType = nalHeader & 0x1F;
-
-            const uint8_t* dataPtr = payload + 1;
-            size_t remaining = size - 1;
-
-            while (remaining > 0) {
-                size_t fragmentSize = std::min(remaining, MAX_PAYLOAD_SIZE);
-                const bool isFirst = (dataPtr == payload + 1);
-                const bool isLast = (remaining <= MAX_PAYLOAD_SIZE);
-
-                uint8_t fuHeader = nalType;
-                if (isFirst) fuHeader |= 0x80;
-                if (isLast)  fuHeader |= 0x40;
-
-                Header header;
-                BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), isLast);
-
-                m_buffer.resize(sizeof(Header) + 2 + fragmentSize + 16, 0);
-                std::memcpy(m_buffer.data(), &header, sizeof(Header));
-                m_buffer[sizeof(Header)] = fuIndicator;
-                m_buffer[sizeof(Header) + 1] = fuHeader;
-                std::memcpy(m_buffer.data() + sizeof(Header) + 2, dataPtr, fragmentSize);
-
-                int length = sizeof(Header) + 2 + fragmentSize;
-                srtp_protect(m_sendSession, m_buffer.data(), &length);
-
-                m_socket.send(asio::const_buffer(m_buffer.data(), length));
+                if (!SendNoThrow(m_socket, m_sendBuffer.data(), static_cast<size_t>(length))) {
+                    return;
+                }
 
                 dataPtr += fragmentSize;
                 remaining -= fragmentSize;
@@ -395,95 +559,37 @@ namespace SRTP {
     }
 
     asio::awaitable<void> Stream::AsyncSend(const uint8_t* payload, const size_t size) {
-        if (size == 0) co_return;
+        if (!payload || size == 0) co_return;
         const uint32_t currentTimestamp = m_timestamp.fetch_add(m_timestampInc);
-        std::array<uint8_t, sizeof(Header) + 2 + MAX_PAYLOAD_SIZE + 16> sendBuffer{};
+        co_await AsyncSendNal(payload, size, currentTimestamp, true);
+    }
 
-        if (size <= MAX_PAYLOAD_SIZE) {
-            Header header;
-            BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), true);
-
-            std::memcpy(sendBuffer.data(), &header, sizeof(Header));
-            std::memcpy(sendBuffer.data() + sizeof(Header), payload, size);
-
-            int length = sizeof(Header) + size;
-            if (srtp_protect(m_sendSession, sendBuffer.data(), &length) != srtp_err_status_ok) {
-                if ((++g_protectFailCount % 100) == 1) {
-                    Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
-                }
-                co_return;
-            }
-
-            if (!SendNoThrow(m_socket, sendBuffer.data(), static_cast<size_t>(length))) {
-                co_return;
-            }
-        } else {
-            const uint8_t nalHeader = payload[0];
-            const uint8_t fuIndicator = (nalHeader & 0xE0) | 28;
-            const uint8_t nalType = nalHeader & 0x1F;
-
-            const uint8_t* dataPtr = payload + 1;
-            size_t remaining = size - 1;
-
-            while (remaining > 0) {
-                size_t fragmentSize = std::min(remaining, MAX_PAYLOAD_SIZE);
-                const bool isFirst = (dataPtr == payload + 1);
-                const bool isLast = (remaining <= MAX_PAYLOAD_SIZE);
-
-                uint8_t fuHeader = nalType;
-                if (isFirst) fuHeader |= 0x80;
-                if (isLast)  fuHeader |= 0x40;
-
-                Header header;
-                BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), isLast);
-
-                std::memcpy(sendBuffer.data(), &header, sizeof(Header));
-                sendBuffer[sizeof(Header)] = fuIndicator;
-                sendBuffer[sizeof(Header) + 1] = fuHeader;
-                std::memcpy(sendBuffer.data() + sizeof(Header) + 2, dataPtr, fragmentSize);
-
-                int length = sizeof(Header) + 2 + fragmentSize;
-                if (srtp_protect(m_sendSession, sendBuffer.data(), &length) != srtp_err_status_ok) {
-                    if ((++g_protectFailCount % 100) == 1) {
-                        Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
-                    }
-                    co_return;
-                }
-
-                if (!SendNoThrow(m_socket, sendBuffer.data(), static_cast<size_t>(length))) {
-                    co_return;
-                }
-
-                dataPtr += fragmentSize;
-                remaining -= fragmentSize;
-            }
-        }
+    asio::awaitable<void> Stream::AsyncSend(const std::vector<uint8_t>& payloadData) {
+        co_await AsyncSend(payloadData.data(), payloadData.size());
     }
 
     asio::awaitable<void> Stream::AsyncSendNal(const uint8_t* payload, const size_t size, const uint32_t timestamp, const bool marker) {
-        if (size == 0) co_return;
-        std::array<uint8_t, sizeof(Header) + 3 + MAX_PAYLOAD_SIZE + 16> sendBuffer{};
+        if (!payload || size == 0 || !m_sendSession) co_return;
 
         if (size <= MAX_PAYLOAD_SIZE) {
-            Header header;
-            BuildRtpHeader(&header, timestamp, m_sequence.fetch_add(1), marker);
+            BuildRtpHeader(m_sendBuffer.data(), timestamp, m_sequence.fetch_add(1), marker);
+            std::memcpy(m_sendBuffer.data() + sizeof(Header), payload, size);
 
-            std::memcpy(sendBuffer.data(), &header, sizeof(Header));
-            std::memcpy(sendBuffer.data() + sizeof(Header), payload, size);
-
-            int length = sizeof(Header) + size;
-            if (srtp_protect(m_sendSession, sendBuffer.data(), &length) != srtp_err_status_ok) {
+            int length = static_cast<int>(sizeof(Header) + size);
+            if (srtp_protect(m_sendSession, m_sendBuffer.data(), &length) != srtp_err_status_ok) {
                 if ((++g_protectFailCount % 100) == 1) {
                     Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
                 }
                 co_return;
             }
 
-            if (!SendNoThrow(m_socket, sendBuffer.data(), static_cast<size_t>(length))) {
-                co_return;
-            }
+            SendNoThrow(m_socket, m_sendBuffer.data(), static_cast<size_t>(length));
             co_return;
         }
+
+        // Micro-burst pacer for multi-packet frames (prevents UDP tail drops on budget phone Wi-Fi TX rings)
+        asio::steady_timer pacerTimer(m_context.get_executor());
+        size_t packetsInBurst = 0;
 
         if (m_videoCodec == VideoCodec::H265) {
             if (size < 3) {
@@ -509,30 +615,34 @@ namespace SRTP {
                 if (isLast)  fuHeader |= 0x40;
 
                 const bool markerBit = marker && isLast;
+                BuildRtpHeader(m_sendBuffer.data(), timestamp, m_sequence.fetch_add(1), markerBit);
+                m_sendBuffer[sizeof(Header)] = fuIndicator0;
+                m_sendBuffer[sizeof(Header) + 1] = fuIndicator1;
+                m_sendBuffer[sizeof(Header) + 2] = fuHeader;
+                std::memcpy(m_sendBuffer.data() + sizeof(Header) + 3, dataPtr, fragmentSize);
 
-                Header header;
-                BuildRtpHeader(&header, timestamp, m_sequence.fetch_add(1), markerBit);
-
-                std::memcpy(sendBuffer.data(), &header, sizeof(Header));
-                sendBuffer[sizeof(Header)] = fuIndicator0;
-                sendBuffer[sizeof(Header) + 1] = fuIndicator1;
-                sendBuffer[sizeof(Header) + 2] = fuHeader;
-                std::memcpy(sendBuffer.data() + sizeof(Header) + 3, dataPtr, fragmentSize);
-
-                int length = sizeof(Header) + 3 + static_cast<int>(fragmentSize);
-                if (srtp_protect(m_sendSession, sendBuffer.data(), &length) != srtp_err_status_ok) {
+                int length = static_cast<int>(sizeof(Header) + 3 + fragmentSize);
+                if (srtp_protect(m_sendSession, m_sendBuffer.data(), &length) != srtp_err_status_ok) {
                     if ((++g_protectFailCount % 100) == 1) {
                         Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
                     }
                     co_return;
                 }
 
-                if (!SendNoThrow(m_socket, sendBuffer.data(), static_cast<size_t>(length))) {
+                if (!SendNoThrow(m_socket, m_sendBuffer.data(), static_cast<size_t>(length))) {
                     co_return;
                 }
 
                 dataPtr += fragmentSize;
                 remaining -= fragmentSize;
+
+                if (remaining > 0 && ++packetsInBurst >= PACING_BURST_PACKETS) {
+                    packetsInBurst = 0;
+                    pacerTimer.expires_after(PACING_DELAY);
+                    std::error_code ec;
+                    co_await pacerTimer.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+                    if (ec) co_return;
+                }
             }
             co_return;
         }
@@ -554,29 +664,33 @@ namespace SRTP {
             if (isLast)  fuHeader |= 0x40;
 
             const bool markerBit = marker && isLast;
+            BuildRtpHeader(m_sendBuffer.data(), timestamp, m_sequence.fetch_add(1), markerBit);
+            m_sendBuffer[sizeof(Header)] = fuIndicator;
+            m_sendBuffer[sizeof(Header) + 1] = fuHeader;
+            std::memcpy(m_sendBuffer.data() + sizeof(Header) + 2, dataPtr, fragmentSize);
 
-            Header header;
-            BuildRtpHeader(&header, timestamp, m_sequence.fetch_add(1), markerBit);
-
-            std::memcpy(sendBuffer.data(), &header, sizeof(Header));
-            sendBuffer[sizeof(Header)] = fuIndicator;
-            sendBuffer[sizeof(Header) + 1] = fuHeader;
-            std::memcpy(sendBuffer.data() + sizeof(Header) + 2, dataPtr, fragmentSize);
-
-            int length = sizeof(Header) + 2 + static_cast<int>(fragmentSize);
-            if (srtp_protect(m_sendSession, sendBuffer.data(), &length) != srtp_err_status_ok) {
+            int length = static_cast<int>(sizeof(Header) + 2 + fragmentSize);
+            if (srtp_protect(m_sendSession, m_sendBuffer.data(), &length) != srtp_err_status_ok) {
                 if ((++g_protectFailCount % 100) == 1) {
                     Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
                 }
                 co_return;
             }
 
-            if (!SendNoThrow(m_socket, sendBuffer.data(), static_cast<size_t>(length))) {
+            if (!SendNoThrow(m_socket, m_sendBuffer.data(), static_cast<size_t>(length))) {
                 co_return;
             }
 
             dataPtr += fragmentSize;
             remaining -= fragmentSize;
+
+            if (remaining > 0 && ++packetsInBurst >= PACING_BURST_PACKETS) {
+                packetsInBurst = 0;
+                pacerTimer.expires_after(PACING_DELAY);
+                std::error_code ec;
+                co_await pacerTimer.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+                if (ec) co_return;
+            }
         }
     }
 
@@ -585,262 +699,85 @@ namespace SRTP {
     }
 
     bool Stream::ConsumeReceiveLossSignal() {
-        return m_receiveLossSignal.exchange(0) != 0;
+        return m_receiveLossSignal.exchange(0, std::memory_order_acq_rel) != 0;
+    }
+
+    uint32_t Stream::ConsumeReceiveLossCount() {
+        return m_receiveLossSignal.exchange(0, std::memory_order_acq_rel);
     }
 
     asio::awaitable<void> Stream::AsyncReceive(std::vector<uint8_t>& payload) {
         if (m_isReceiving.exchange(true)) {
-            m_stopReceiving.store(true);
-            m_stopReceivingSignal.cancel();
+            Close();
             co_return;
         }
 
         struct ReceiveGuard {
             std::atomic<bool>& isReceiving;
-            std::atomic<bool>& stopReceiving;
             ~ReceiveGuard() {
-                stopReceiving.store(false);
-                isReceiving.store(false);
+                isReceiving.store(false, std::memory_order_release);
             }
-        } guard{m_isReceiving, m_stopReceiving};
+        } guard{m_isReceiving};
 
-        m_stopReceiving.store(false);
-        m_stopReceivingSignal.expires_at((asio::steady_timer::time_point::max)());
-
+        m_stopReceiving.store(false, std::memory_order_release);
         payload.clear();
 
-        bool frameActive = false;
-        bool markerSeen = false;
-        uint16_t expectedSeq = 0;
-        uint16_t markerSeq = 0;
-        uint32_t frameTimestamp = 0;
-
-        static constexpr uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
-        std::unordered_map<uint16_t, std::vector<uint8_t>> pendingPayloads;
-        static constexpr size_t MAX_REORDERED_PACKETS = 2048;
-
-        while (!m_stopReceiving.load()) {
+        while (!m_stopReceiving.load(std::memory_order_acquire)) {
             std::error_code ec;
-            std::error_code stopEc;
-            (void)stopEc;
-            int length{};
+            const size_t received = co_await m_socket.async_receive(
+                asio::buffer(m_recvBuffer),
+                asio::redirect_error(asio::use_awaitable, ec)
+            );
 
-            {
-                using namespace asio::experimental::awaitable_operators;
-                auto result = co_await (
-                    m_socket.async_receive(
-                        asio::buffer(m_buffer),
-                        asio::redirect_error(asio::use_awaitable, ec)
-                    )
-                    || m_stopReceivingSignal.async_wait(asio::redirect_error(asio::use_awaitable, stopEc))
-                );
-
-                if (result.index() == 0) {
-                    length = std::get<0>(result);
-                } else {
-                    payload.clear();
-                    break;
-                }
-            }
-
-            if (ec) {
+            if (ec || m_stopReceiving.load(std::memory_order_acquire)) {
                 payload.clear();
                 break;
             }
 
-            if (srtp_unprotect(m_recvSession, m_buffer.data(), &length) != srtp_err_status_ok) {
-                m_receiveLossSignal.fetch_add(1);
-                if ((++g_unprotectFailCount % 100) == 1) {
-                    Debug::LogWarning("SRTP unprotect failed (count={})", g_unprotectFailCount.load());
-                }
-                continue;
-            }
-
-            if (length <= sizeof(Header)) continue;
-
-            const Header* header = reinterpret_cast<Header*>(m_buffer.data());
-            const bool frameComplete = (header->m_pt & 0x80) != 0;
-            const uint16_t seq = boost::endian::big_to_native(header->seq);
-            const uint32_t timestamp = boost::endian::big_to_native(header->timestamp);
-            g_rtpReceivedCount.fetch_add(1);
-
-            const uint8_t* rtpPayload = m_buffer.data() + sizeof(Header);
-            const size_t rtpPayloadLen = length - sizeof(Header);
-            if (rtpPayloadLen == 0) continue;
-
-            if (!frameActive || timestamp != frameTimestamp) {
-                if (frameActive) {
-                    m_receiveLossSignal.fetch_add(1);
-                }
-                frameActive = true;
-                markerSeen = false;
-                payload.clear();
-                pendingPayloads.clear();
-                frameTimestamp = timestamp;
-                expectedSeq = seq;
-            }
-
-            std::vector<uint8_t> chunk;
-
-            if (!BuildChunkFromRtpPayload(m_videoCodec, rtpPayload, rtpPayloadLen, chunk)) {
-                m_receiveLossSignal.fetch_add(1);
-                payload.clear();
-                pendingPayloads.clear();
-                frameActive = false;
-                continue;
-            }
-
-            pendingPayloads.try_emplace(seq, std::move(chunk));
-            if (frameComplete) {
-                markerSeen = true;
-                markerSeq = seq;
-            }
-
-            if (pendingPayloads.size() > MAX_REORDERED_PACKETS) {
-                m_receiveLossSignal.fetch_add(1);
-                payload.clear();
-                pendingPayloads.clear();
-                frameActive = false;
-                markerSeen = false;
-                continue;
-            }
-
-            bool dropFrame = false;
-            while (true) {
-                auto it = pendingPayloads.find(expectedSeq);
-                if (it == pendingPayloads.end()) break;
-
-                const std::vector<uint8_t>& orderedChunk = it->second;
-                if (payload.empty()) {
-                    if (orderedChunk.size() < sizeof(kStartCode) ||
-                        !std::equal(kStartCode, kStartCode + sizeof(kStartCode), orderedChunk.begin())) {
-                        m_receiveLossSignal.fetch_add(1);
-                        payload.clear();
-                        pendingPayloads.clear();
-                        frameActive = false;
-                        markerSeen = false;
-                        dropFrame = true;
-                        break;
-                    }
-                }
-
-                payload.insert(payload.end(), orderedChunk.begin(), orderedChunk.end());
-                pendingPayloads.erase(it);
-
-                if (markerSeen && expectedSeq == markerSeq) {
-                    co_return;
-                }
-                expectedSeq = static_cast<uint16_t>(expectedSeq + 1);
-            }
-
-            if (dropFrame) {
-                continue;
-            }
-        }
-    }
-
-    asio::awaitable<void> Stream::AsyncSend(const std::vector<uint8_t>& payloadData) {
-        const uint64_t size = payloadData.size();
-        const uint8_t* payload = payloadData.data();
-
-        if (size == 0) co_return;
-        const uint32_t currentTimestamp = m_timestamp.fetch_add(m_timestampInc);
-        std::array<uint8_t, sizeof(Header) + 2 + MAX_PAYLOAD_SIZE + 16> sendBuffer{};
-
-        if (size <= MAX_PAYLOAD_SIZE) {
-            Header header;
-            BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), true);
-
-            std::memcpy(sendBuffer.data(), &header, sizeof(Header));
-            std::memcpy(sendBuffer.data() + sizeof(Header), payload, size);
-
-            int length = sizeof(Header) + size;
-            srtp_protect(m_sendSession, sendBuffer.data(), &length);
-            if (!SendNoThrow(m_socket, sendBuffer.data(), static_cast<size_t>(length))) {
+            if (ProcessVideoPacket(m_recvBuffer.data(), static_cast<int>(received), payload)) {
                 co_return;
             }
-        } else {
-            const uint8_t nalHeader = payload[0];
-            const uint8_t fuIndicator = (nalHeader & 0xE0) | 28;
-            const uint8_t nalType = nalHeader & 0x1F;
-
-            const uint8_t* dataPtr = payload + 1;
-            size_t remaining = size - 1;
-
-            while (remaining > 0) {
-                size_t fragmentSize = std::min(remaining, MAX_PAYLOAD_SIZE);
-                const bool isFirst = (dataPtr == payload + 1);
-                const bool isLast = (remaining <= MAX_PAYLOAD_SIZE);
-
-                uint8_t fuHeader = nalType;
-                if (isFirst) fuHeader |= 0x80;
-                if (isLast)  fuHeader |= 0x40;
-
-                Header header;
-                BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), isLast);
-
-                std::memcpy(sendBuffer.data(), &header, sizeof(Header));
-                sendBuffer[sizeof(Header)] = fuIndicator;
-                sendBuffer[sizeof(Header) + 1] = fuHeader;
-                std::memcpy(sendBuffer.data() + sizeof(Header) + 2, dataPtr, fragmentSize);
-
-                int length = sizeof(Header) + 2 + fragmentSize;
-                srtp_protect(m_sendSession, sendBuffer.data(), &length);
-
-                if (!SendNoThrow(m_socket, sendBuffer.data(), static_cast<size_t>(length))) {
-                    co_return;
-                }
-
-                dataPtr += fragmentSize;
-                remaining -= fragmentSize;
-            }
         }
     }
 
-    void Stream::SendRaw(const uint8_t* payload, size_t size) {
-        if (size == 0) return;
+    void Stream::SendRaw(const uint8_t* payload, const size_t size) {
+        if (!payload || size == 0 || !m_sendSession) return;
         const uint32_t currentTimestamp = m_timestamp.fetch_add(m_timestampInc);
 
         if (size <= MAX_PAYLOAD_SIZE) {
-            Header header;
-            BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), true);
+            BuildRtpHeader(m_sendBuffer.data(), currentTimestamp, m_sequence.fetch_add(1), true);
+            std::memcpy(m_sendBuffer.data() + sizeof(Header), payload, size);
 
-            m_buffer.resize(sizeof(Header) + size + 16, 0);
-            std::memcpy(m_buffer.data(), &header, sizeof(Header));
-            std::memcpy(m_buffer.data() + sizeof(Header), payload, size);
-
-            int length = sizeof(Header) + static_cast<int>(size);
-            if (srtp_protect(m_sendSession, m_buffer.data(), &length) != srtp_err_status_ok) {
+            int length = static_cast<int>(sizeof(Header) + size);
+            if (srtp_protect(m_sendSession, m_sendBuffer.data(), &length) != srtp_err_status_ok) {
                 if ((++g_protectFailCount % 100) == 1) {
                     Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
                 }
                 return;
             }
-            m_socket.send(asio::const_buffer(m_buffer.data(), length));
+            SendNoThrow(m_socket, m_sendBuffer.data(), static_cast<size_t>(length));
         } else {
             const uint8_t* dataPtr = payload;
             size_t remaining = size;
 
             while (remaining > 0) {
-                size_t fragmentSize = std::min(remaining, MAX_PAYLOAD_SIZE);
+                const size_t fragmentSize = std::min(remaining, MAX_PAYLOAD_SIZE);
                 const bool isLast = (remaining <= MAX_PAYLOAD_SIZE);
 
-                Header header;
-                BuildRtpHeader(&header, currentTimestamp, m_sequence.fetch_add(1), isLast);
+                BuildRtpHeader(m_sendBuffer.data(), currentTimestamp, m_sequence.fetch_add(1), isLast);
+                std::memcpy(m_sendBuffer.data() + sizeof(Header), dataPtr, fragmentSize);
 
-                m_buffer.resize(sizeof(Header) + fragmentSize + 16, 0);
-                std::memcpy(m_buffer.data(), &header, sizeof(Header));
-                std::memcpy(m_buffer.data() + sizeof(Header), dataPtr, fragmentSize);
-
-                int length = sizeof(Header) + static_cast<int>(fragmentSize);
-                if (srtp_protect(m_sendSession, m_buffer.data(), &length) != srtp_err_status_ok) {
+                int length = static_cast<int>(sizeof(Header) + fragmentSize);
+                if (srtp_protect(m_sendSession, m_sendBuffer.data(), &length) != srtp_err_status_ok) {
                     if ((++g_protectFailCount % 100) == 1) {
                         Debug::LogWarning("SRTP protect failed (count={})", g_protectFailCount.load());
                     }
                     return;
                 }
 
-                m_socket.send(asio::const_buffer(m_buffer.data(), length));
+                if (!SendNoThrow(m_socket, m_sendBuffer.data(), static_cast<size_t>(length))) {
+                    return;
+                }
 
                 dataPtr += fragmentSize;
                 remaining -= fragmentSize;
@@ -848,157 +785,84 @@ namespace SRTP {
         }
     }
 
-    asio::awaitable<void> Stream::AsyncReceiveRaw(std::vector<uint8_t>& payload) {
+    asio::awaitable<bool> Stream::AsyncReceiveRawPacket(std::vector<uint8_t>& payload, uint16_t& outSeq, uint32_t& outTimestamp) {
         if (m_isReceiving.exchange(true)) {
-            m_stopReceiving.store(true);
-            m_stopReceivingSignal.cancel();
-            co_return;
+            Close();
+            co_return false;
         }
 
         struct ReceiveGuard {
             std::atomic<bool>& isReceiving;
-            std::atomic<bool>& stopReceiving;
             ~ReceiveGuard() {
-                stopReceiving.store(false);
-                isReceiving.store(false);
+                isReceiving.store(false, std::memory_order_release);
             }
-        } guard{m_isReceiving, m_stopReceiving};
+        } guard{m_isReceiving};
 
-        m_stopReceiving.store(false);
-        m_stopReceivingSignal.expires_at((asio::steady_timer::time_point::max)());
-
+        m_stopReceiving.store(false, std::memory_order_release);
         payload.clear();
 
-        bool frameActive = false;
-        bool markerSeen = false;
-        uint16_t expectedSeq = 0;
-        uint16_t markerSeq = 0;
-        uint32_t frameTimestamp = 0;
-
-        std::unordered_map<uint16_t, std::vector<uint8_t>> pendingPayloads;
-        static constexpr size_t MAX_REORDERED_PACKETS = 2048;
-
-        while (!m_stopReceiving.load()) {
+        while (!m_stopReceiving.load(std::memory_order_acquire)) {
             std::error_code ec;
-            std::error_code stopEc;
-            (void)stopEc;
-            int length{};
+            const size_t received = co_await m_socket.async_receive(
+                asio::buffer(m_recvBuffer),
+                asio::redirect_error(asio::use_awaitable, ec)
+            );
 
-            {
-                using namespace asio::experimental::awaitable_operators;
-                auto result = co_await (
-                    m_socket.async_receive(
-                        asio::buffer(m_buffer),
-                        asio::redirect_error(asio::use_awaitable, ec)
-                    )
-                    || m_stopReceivingSignal.async_wait(asio::redirect_error(asio::use_awaitable, stopEc))
-                );
-
-                if (result.index() == 0) {
-                    length = std::get<0>(result);
-                } else {
-                    payload.clear();
-                    break;
-                }
-            }
-
-            if (ec) {
+            if (ec || m_stopReceiving.load(std::memory_order_acquire)) {
                 payload.clear();
-                break;
+                co_return false;
             }
 
-            if (srtp_unprotect(m_recvSession, m_buffer.data(), &length) != srtp_err_status_ok) {
-                m_receiveLossSignal.fetch_add(1);
+            int length = static_cast<int>(received);
+            if (!m_recvSession || srtp_unprotect(m_recvSession, m_recvBuffer.data(), &length) != srtp_err_status_ok) {
+                m_receiveLossSignal.fetch_add(1, std::memory_order_relaxed);
                 if ((++g_unprotectFailCount % 100) == 1) {
                     Debug::LogWarning("SRTP unprotect failed (count={})", g_unprotectFailCount.load());
                 }
                 continue;
             }
 
-            if (length <= sizeof(Header)) continue;
-
-            const Header* header = reinterpret_cast<Header*>(m_buffer.data());
-            const bool frameComplete = (header->m_pt & 0x80) != 0;
-            const uint16_t seq = boost::endian::big_to_native(header->seq);
-            const uint32_t timestamp = boost::endian::big_to_native(header->timestamp);
-            g_rtpReceivedCount.fetch_add(1);
-
-            const uint8_t* rtpPayload = m_buffer.data() + sizeof(Header);
-            const size_t rtpPayloadLen = length - sizeof(Header);
-            if (rtpPayloadLen == 0) continue;
-
-            if (!frameActive || timestamp != frameTimestamp) {
-                if (frameActive) {
-                    m_receiveLossSignal.fetch_add(1);
-                }
-                frameActive = true;
-                markerSeen = false;
-                payload.clear();
-                pendingPayloads.clear();
-                frameTimestamp = timestamp;
-                expectedSeq = seq;
-            }
-
-            std::vector<uint8_t> chunk(rtpPayload, rtpPayload + rtpPayloadLen);
-
-            pendingPayloads.try_emplace(seq, std::move(chunk));
-            if (frameComplete) {
-                markerSeen = true;
-                markerSeq = seq;
-            }
-
-            if (pendingPayloads.size() > MAX_REORDERED_PACKETS) {
-                m_receiveLossSignal.fetch_add(1);
-                payload.clear();
-                pendingPayloads.clear();
-                frameActive = false;
-                markerSeen = false;
+            if (length <= static_cast<int>(sizeof(Header))) {
                 continue;
             }
 
-            bool dropFrame = false;
-            while (true) {
-                auto it = pendingPayloads.find(expectedSeq);
-                if (it == pendingPayloads.end()) break;
-
-                const std::vector<uint8_t>& orderedChunk = it->second;
-
-                payload.insert(payload.end(), orderedChunk.begin(), orderedChunk.end());
-                pendingPayloads.erase(it);
-
-                if (markerSeen && expectedSeq == markerSeq) {
-                    co_return;
-                }
-                expectedSeq = static_cast<uint16_t>(expectedSeq + 1);
-            }
-            if (dropFrame) {
+            const Header* header = reinterpret_cast<const Header*>(m_recvBuffer.data());
+            outSeq = boost::endian::big_to_native(header->seq);
+            outTimestamp = boost::endian::big_to_native(header->timestamp);
+            const uint8_t* rtpPayload = m_recvBuffer.data() + sizeof(Header);
+            const size_t rtpPayloadLen = static_cast<size_t>(length) - sizeof(Header);
+            if (rtpPayloadLen == 0) {
                 continue;
             }
+
+            payload.assign(rtpPayload, rtpPayload + rtpPayloadLen);
+            g_rtpReceivedCount.fetch_add(1, std::memory_order_relaxed);
+            co_return true;
         }
+
+        co_return false;
+    }
+
+    asio::awaitable<void> Stream::AsyncReceiveRaw(std::vector<uint8_t>& payload) {
+        uint16_t seq = 0;
+        uint32_t ts = 0;
+        co_await AsyncReceiveRawPacket(payload, seq, ts);
     }
 
     void Stream::ConfigureSocketBuffers() {
         std::error_code ec;
         m_socket.set_option(asio::socket_base::send_buffer_size(static_cast<int>(SOCKET_BUFFER_SIZE)), ec);
-        if (ec) {
-            Debug::LogWarning("Failed to set UDP send buffer size to {} bytes: {}", SOCKET_BUFFER_SIZE, ec.message());
-        }
-
         ec.clear();
         m_socket.set_option(asio::socket_base::receive_buffer_size(static_cast<int>(SOCKET_BUFFER_SIZE)), ec);
-        if (ec) {
-            Debug::LogWarning("Failed to set UDP receive buffer size to {} bytes: {}", SOCKET_BUFFER_SIZE, ec.message());
-        }
     }
 
     std::vector<uint8_t> Stream::GenerateKey() {
         constexpr size_t KEY_SIZE = 32;
-
         std::vector<uint8_t> key(KEY_SIZE);
 
         if (RAND_bytes(key.data(), static_cast<int>(key.size())) != 1) {
             Debug::LogError("OpenSSL RAND_bytes failed");
-            throw;
+            throw std::runtime_error("OpenSSL RAND_bytes failed");
         }
 
         return key;
@@ -1015,21 +879,20 @@ namespace SRTP {
         policy.key = const_cast<uint8_t*>(key.data());
         policy.next = nullptr;
 
-        srtp_t session;
+        srtp_t session = nullptr;
         if (srtp_create(&session, &policy) != srtp_err_status_ok) {
             Debug::LogError("Failed to create SRTP session");
+            return nullptr;
         }
 
         return session;
     }
-
 
     void Stream::BuildRtpHeader(void* dst, const uint32_t timestamp, const uint16_t sequence, const bool marker) const {
         constexpr uint8_t PayloadType = 96;
 
         Header header{};
         header.v_p_x_cc = 0x80;
-
         header.m_pt = (marker ? 0x80 : 0x00) | (PayloadType & 0x7F);
         header.seq = boost::endian::native_to_big(sequence);
         header.timestamp = boost::endian::native_to_big(timestamp);

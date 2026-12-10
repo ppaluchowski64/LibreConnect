@@ -12,6 +12,7 @@
 #include <mutex>
 #include <vector>
 
+#ifdef IOS_DEVICE
 #include <QVideoFrame>
 #include <QCamera>
 #include <QMediaCaptureSession>
@@ -21,14 +22,13 @@
 extern "C" {
     #include <libswscale/swscale.h>
 }
+#endif
 
 enum class StreamStartFailReason : uint8_t {
     None = 0,
     IncorrectConfig = 1,
     InternalError = 2
-
 };
-
 
 class NetworkCameraModule final : public BaseModule {
 private:
@@ -38,14 +38,15 @@ private:
     static void UpdateMainServiceCameraRequest(bool enabled);
     static bool StartMainServiceCameraFrameReceiver(const std::string& cameraID, int32_t width, int32_t height, int32_t fps, int32_t bitrate);
     static void StopMainServiceCameraFrameReceiver();
-    static bool IsCameraFormatSupportedByCodec(const AVCodec* codec, int width, int height, int requestedFps);
+    static void RequestMainServiceCameraSyncFrame();
+    static void UpdateMainServiceCameraBitrate(int32_t bitrateBps);
     static QString QueryMainServiceCameraConfigurationsJson();
+    static std::vector<CameraSpecification> FetchCamerasSpecification_Android();
 
     asio::awaitable<void> SendEncodedFrame(std::vector<uint8_t> accessUnit, int32_t flags, int64_t ptsUs, uint64_t generation, int64_t enqueuedAtUs);
 
     static void StopStream_Android();
     void StartStream_Android(size_t requestID, const std::string& cameraID, CameraFormat requestedFormat);
-
 #endif
 
 #ifdef IOS_DEVICE
@@ -55,10 +56,12 @@ private:
     void StartStream_IOS(size_t requestID, const std::string& cameraID, CameraFormat requestedFormat);
 
     asio::awaitable<void> SendFrame_IOS(QVideoFrame frame, int64_t enqueuedAtUs);
+    static std::vector<CameraSpecification> FetchCamerasSpecificationForCodec(const AVCodec* codec);
 
     std::unique_ptr<QMediaCaptureSession> m_captureSession;
     std::unique_ptr<QCamera> m_camera;
     std::unique_ptr<QVideoSink> m_videoSink;
+    QMetaObject::Connection m_videoFrameConnection;
 
     const AVCodec* m_codec{nullptr};
     AVCodecContext* m_codecContext{nullptr};
@@ -66,7 +69,6 @@ private:
     AVFrame* m_reusableSendFrame{nullptr};
     AVFrame* m_reusableAndroidConvertFrame{nullptr};
     AVPacket* m_reusableEncodePacket{nullptr};
-
 #endif
 
     bool TryReserveFrameSlot(const char* sourceTag);
@@ -85,13 +87,11 @@ private:
     std::shared_ptr<SRTP::Stream> ClearVideoStream();
 
     asio::awaitable<void> StartStream(size_t requestID, std::string cameraID, CameraFormat requestedFormat);
-    static std::vector<CameraSpecification> FetchCamerasSpecificationForCodec(const AVCodec* codec);
 
     std::shared_ptr<SRTP::Stream> m_videoStream;
     mutable std::mutex m_videoStreamMutex;
     std::vector<uint8_t> m_localKey;
     std::vector<uint8_t> m_remoteKey;
-
 
     int64_t m_ptsCounter{0};
     std::atomic<uint16_t> m_portNumber{0};
@@ -117,7 +117,6 @@ private:
     std::atomic<uint32_t> m_perfMaxQueueDepth{0};
     std::atomic<int64_t> m_perfWindowStartUs{0};
     std::atomic<int64_t> m_perfNextLogUs{0};
-    QMetaObject::Connection m_videoFrameConnection;
 
     std::vector<std::vector<uint8_t>> m_h264ParameterSets;
     uint8_t m_h264LengthSize{4};

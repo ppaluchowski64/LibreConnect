@@ -2,6 +2,12 @@
 
 #include "framework.h"
 #include <queue>
+#include <vector>
+
+struct PushedFrame
+{
+	std::vector<BYTE> data;
+};
 
 class FrameGenerator
 {
@@ -12,6 +18,7 @@ class FrameGenerator
 	MFTIME _prevTime;
 	HANDLE _deviceHandle;
 	GUID _clsid;
+	PushedFrame _externalFrame;
 	wil::com_ptr_nothrow<ID3D11Texture2D> _texture;
 	wil::com_ptr_nothrow<ID2D1RenderTarget> _renderTarget;
 	wil::com_ptr_nothrow<ID2D1SolidColorBrush> _whiteBrush;

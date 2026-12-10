@@ -242,10 +242,30 @@ extern "C" {
         std::shared_ptr<VCamInstance> instance = std::make_shared<VCamInstance>();
 
         {
-            int fd = shm_open("/video_vcam_counter", O_RDWR | O_CREAT, 0666);
-            ftruncate(fd, sizeof(std::atomic<uint16_t>));
-            uint16_t nextHandle = static_cast<std::atomic<uint16_t> *>(mmap(nullptr, sizeof(std::atomic<uint32_t>),PROT_READ | PROT_WRITE, MAP_SHARED, fd,0))->fetch_add(1);
-            *handle = reinterpret_cast<void*>(static_cast<uint64_t>(nextHandle));
+            static std::atomic<uint32_t> fallbackCounter{1};
+            uint32_t nextHandle = 0;
+            const int fd = shm_open("/video_vcam_counter", O_RDWR | O_CREAT, 0666);
+            if (fd >= 0) {
+                if (ftruncate(fd, sizeof(std::atomic<uint32_t>)) == 0) {
+                    void* mapped = mmap(
+                        nullptr,
+                        sizeof(std::atomic<uint32_t>),
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        fd,
+                        0
+                    );
+                    if (mapped != MAP_FAILED) {
+                        nextHandle = static_cast<std::atomic<uint32_t>*>(mapped)->fetch_add(1) + 1;
+                        munmap(mapped, sizeof(std::atomic<uint32_t>));
+                    }
+                }
+                close(fd);
+            }
+            if (nextHandle == 0) {
+                nextHandle = fallbackCounter.fetch_add(1);
+            }
+            *handle = reinterpret_cast<void*>(static_cast<uintptr_t>(nextHandle));
         }
 
         g_instances[*handle] = instance;
@@ -305,14 +325,27 @@ extern "C" {
 
         {
             const std::string result = WaitForDeviceByLabel(deviceName);
-
-            int i = 0;
-            for (; i < result.size(); ++i) {
-                if (result[i] >= '0' && result[i] <= '9') { break; }
+            if (result.empty()) {
+                SetError("Timed out waiting for v4l2loopback device", *handle);
+                return VCAM_ERROR_INIT_FAILED;
             }
 
-            std::string parsed = result.substr(i, result.size() - 1);
-            deviceID = std::stoi(parsed);
+            size_t digitPos = 0;
+            while (digitPos < result.size() && (result[digitPos] < '0' || result[digitPos] > '9')) {
+                ++digitPos;
+            }
+
+            if (digitPos >= result.size()) {
+                SetError(fmt::format("Failed to parse v4l2loopback device path: {}", result), *handle);
+                return VCAM_ERROR_INIT_FAILED;
+            }
+
+            try {
+                deviceID = std::stoi(result.substr(digitPos));
+            } catch (const std::exception&) {
+                SetError(fmt::format("Invalid v4l2loopback device ID in path: {}", result), *handle);
+                return VCAM_ERROR_INIT_FAILED;
+            }
         }
 
 
@@ -320,12 +353,12 @@ extern "C" {
         instance->v4l2Device = open(device.c_str(), O_WRONLY);
         instance->videoID = deviceID;
 
-        StartWatcher(deviceID, instance->v4l2Device, getpid());
-
         if (instance->v4l2Device < 0) {
             SetError("Failed to open device", *handle);
             return VCAM_ERROR_INIT_FAILED;
         }
+
+        StartWatcher(deviceID, instance->v4l2Device, getpid());
 
         v4l2_format v4l2_format{};
         v4l2_format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
@@ -333,11 +366,18 @@ extern "C" {
         v4l2_format.fmt.pix.height = height;
 
         v4l2_format.fmt.pix.field = V4L2_FIELD_NONE;
-        v4l2_format.fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
-
-        v4l2_format.fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-        v4l2_format.fmt.pix.quantization = V4L2_QUANTIZATION_DEFAULT;
-        v4l2_format.fmt.pix.xfer_func = V4L2_XFER_FUNC_DEFAULT;
+        const bool isYuvFormat = (format == VCAM_FORMAT_NV12 || format == VCAM_FORMAT_YUYV || format == VCAM_FORMAT_YUV420);
+        if (isYuvFormat) {
+            v4l2_format.fmt.pix.colorspace = (height >= 720) ? V4L2_COLORSPACE_REC709 : V4L2_COLORSPACE_SMPTE170M;
+            v4l2_format.fmt.pix.ycbcr_enc = (height >= 720) ? V4L2_YCBCR_ENC_709 : V4L2_YCBCR_ENC_601;
+            v4l2_format.fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+            v4l2_format.fmt.pix.xfer_func = V4L2_XFER_FUNC_709;
+        } else {
+            v4l2_format.fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
+            v4l2_format.fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+            v4l2_format.fmt.pix.quantization = V4L2_QUANTIZATION_DEFAULT;
+            v4l2_format.fmt.pix.xfer_func = V4L2_XFER_FUNC_DEFAULT;
+        }
 
         switch (format) {
             case VCAM_FORMAT_RGB32:

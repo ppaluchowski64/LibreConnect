@@ -5,11 +5,6 @@
 #include "FrameGenerator.h"
 #include "VCamAPI.h"
 
-struct PushedFrame
-{
-	std::vector<BYTE> data;
-};
-
 extern "C++" __declspec(dllimport) bool HasCameraPendingExternalFrame(const GUID& clsid);
 extern "C++" __declspec(dllimport) bool GetCameraExternalFrame(const GUID& clsid, PushedFrame& frame);
 
@@ -282,7 +277,7 @@ HRESULT FrameGenerator::GenerateFromExternal(IMFSample* sample, const GUID& clsi
 	RETURN_HR_IF_NULL(E_POINTER, outSample);
 	*outSample = nullptr;
 
-	PushedFrame frame{};
+	PushedFrame& frame = _externalFrame;
 	if (!GetCameraExternalFrame(clsid, frame))
 	{
 		WINTRACE(L"FrameGenerator::GenerateFromExternal - No frame in shared memory");

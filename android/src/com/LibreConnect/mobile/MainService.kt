@@ -33,6 +33,7 @@ class MainService : Service() {
     external fun nativeOnAudioCaptured(samples: ByteArray)
     external fun nativeOnCameraEncodedSample(
         encodedSample: ByteBuffer,
+        offset: Int,
         size: Int,
         flags: Int,
         ptsUs: Long
@@ -807,9 +808,10 @@ class MainService : Service() {
                 requestedHeight = requestedHeight,
                 requestedFps = requestedFps,
                 requestedBitrate = requestedBitrate
-            ) { encodedSample, size, flags, ptsUs ->
+            ) { encodedSample, offset, size, flags, ptsUs ->
                 activeService?.nativeOnCameraEncodedSample(
                     encodedSample = encodedSample,
+                    offset = offset,
                     size = size,
                     flags = flags,
                     ptsUs = ptsUs
@@ -821,6 +823,18 @@ class MainService : Service() {
         @JvmStatic
         fun stopCameraFrameReceiver() {
             CameraFrameReceiver.stop()
+        }
+
+        @Suppress("unused")
+        @JvmStatic
+        fun requestCameraSyncFrame() {
+            CameraFrameReceiver.requestSyncFrame()
+        }
+
+        @Suppress("unused")
+        @JvmStatic
+        fun updateCameraBitrate(bitrateBps: Int) {
+            CameraFrameReceiver.updateBitrate(bitrateBps)
         }
 
         @JvmStatic

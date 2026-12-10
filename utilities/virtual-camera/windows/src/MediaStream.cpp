@@ -155,16 +155,24 @@ HRESULT MediaStream::Start(IMFMediaType* type)
 
 HRESULT MediaStream::Stop()
 {
+	_sampleThreadRunning.store(false);
+	if (_sampleThread.joinable()) {
+		_sampleThread.join();
+	}
+
+	{
+		winrt::slim_lock_guard lock(_lock);
+		if (_pendingSample) {
+			_pendingSample->Release();
+			_pendingSample = nullptr;
+		}
+	}
+
 	RETURN_HR_IF(MF_E_SHUTDOWN, !_queue || !_allocator);
 
 	RETURN_IF_FAILED(_allocator->UninitializeSampleAllocator());
 	RETURN_IF_FAILED(_queue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr));
 	_state = MF_STREAM_STATE_STOPPED;
-
-	_sampleThreadRunning.store(false);
-	if (_sampleThread.joinable()) {
-		_sampleThread.join();
-	}
 
 	return S_OK;
 }
@@ -192,6 +200,19 @@ HRESULT MediaStream::SetD3DManager(IUnknown* manager)
 
 void MediaStream::Shutdown()
 {
+	_sampleThreadRunning.store(false);
+	if (_sampleThread.joinable()) {
+		_sampleThread.join();
+	}
+
+	{
+		winrt::slim_lock_guard lock(_lock);
+		if (_pendingSample) {
+			_pendingSample->Release();
+			_pendingSample = nullptr;
+		}
+	}
+
 	if (_queue)
 	{
 		LOG_IF_FAILED_MSG(_queue->Shutdown(), "Queue shutdown failed");
@@ -275,17 +296,59 @@ STDMETHODIMP MediaStream::GetStreamDescriptor(IMFStreamDescriptor** ppStreamDesc
 #define CONTINUE_IF_FAILED(x) if(x != S_OK) continue
 
 void MediaStream::SampleHandlerThread() {
-	const float sleepTime = 1000/_fps;
-	const LONGLONG fixedDuration = 10000000/_fps;
+	const UINT safeFps = (_fps > 0) ? _fps : 30;
+	const LONGLONG fixedDuration = 10000000LL / static_cast<LONGLONG>(safeFps);
+
+	HANDLE waitTimer = CreateWaitableTimerExW(
+		nullptr,
+		nullptr,
+		CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+		TIMER_ALL_ACCESS
+	);
+	if (!waitTimer) {
+		waitTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+	}
+
+	LARGE_INTEGER qpcFreq{};
+	QueryPerformanceFrequency(&qpcFreq);
+	LARGE_INTEGER nextFrameTick{};
+	QueryPerformanceCounter(&nextFrameTick);
+	const LONGLONG frameTicks = (qpcFreq.QuadPart > 0)
+		? std::max<LONGLONG>(1, qpcFreq.QuadPart / static_cast<LONGLONG>(safeFps))
+		: 1;
+
 	while (_sampleThreadRunning.load()) {
-		_pendingSample = nullptr;
-		Sleep(sleepTime);
+		nextFrameTick.QuadPart += frameTicks;
+		LARGE_INTEGER nowTick{};
+		QueryPerformanceCounter(&nowTick);
+		const LONGLONG remainingTicks = nextFrameTick.QuadPart - nowTick.QuadPart;
+
+		if (remainingTicks > 0 && qpcFreq.QuadPart > 0) {
+			const LONGLONG remaining100ns = (remainingTicks * 10000000LL) / qpcFreq.QuadPart;
+			if (waitTimer) {
+				LARGE_INTEGER dueTime{};
+				dueTime.QuadPart = -remaining100ns;
+				if (SetWaitableTimer(waitTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
+					WaitForSingleObject(waitTimer, INFINITE);
+				}
+			} else {
+				const DWORD sleepMs = static_cast<DWORD>(std::max<LONGLONG>(1, remaining100ns / 10000LL));
+				Sleep(sleepMs);
+			}
+		} else if (remainingTicks < -frameTicks * 2) {
+			// Resync deadline if we fell significantly behind
+			nextFrameTick = nowTick;
+		}
+
+		if (!_sampleThreadRunning.load()) {
+			break;
+		}
 
 		{
 			winrt::slim_lock_guard lock(_lock);
 
 			if (!_allocator || !_queue) {
-				return;
+				break;
 			}
 
 			wil::com_ptr_nothrow<IMFSample> sample;
@@ -294,17 +357,24 @@ void MediaStream::SampleHandlerThread() {
 			CONTINUE_IF_FAILED(sample->SetSampleDuration(fixedDuration));
 
 			wil::com_ptr_nothrow<IMFSample> outSample;
-			if (FAILED(_generator->GenerateFromExternal(sample.get(), _clsid,  _format, &outSample))) {
+			if (FAILED(_generator->GenerateFromExternal(sample.get(), _clsid, _format, &outSample))) {
 				CONTINUE_IF_FAILED(_generator->Generate(sample.get(), _format, &outSample));
 			}
 
 			if (_pendingSample) {
-				CONTINUE_IF_FAILED(outSample->SetUnknown(MFSampleExtension_Token, _pendingSample));
-				_pendingSample->Release();
+				IUnknown* token = _pendingSample;
+				_pendingSample = nullptr;
+				const HRESULT hr = outSample->SetUnknown(MFSampleExtension_Token, token);
+				token->Release();
+				CONTINUE_IF_FAILED(hr);
 			}
 
 			CONTINUE_IF_FAILED(_queue->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, outSample.get()));
 		}
+	}
+
+	if (waitTimer) {
+		CloseHandle(waitTimer);
 	}
 }
 

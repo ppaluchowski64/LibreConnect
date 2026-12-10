@@ -1,9 +1,11 @@
 #include <CameraUtilities.h>
-#include <QThread>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+
+#ifndef ANDROID_DEVICE
+#include <QThread>
 
 extern "C" {
     #include <libavcodec/avcodec.h>
@@ -313,9 +315,144 @@ const AVCodec* GetDecoderCodec(const CodecID codecID) {
 
     return avcodec_find_decoder(static_cast<AVCodecID>(codecID));
 }
+#endif // !ANDROID_DEVICE
 
 
 namespace CameraUtilitiesLC {
+#ifndef ANDROID_DEVICE
+    namespace {
+        AVPixelFormat SelectHardwarePixelFormat(AVCodecContext* ctx, const AVPixelFormat* pixFmts) {
+            const AVPixelFormat targetHwFmt = ctx && ctx->opaque
+                ? *static_cast<const AVPixelFormat*>(ctx->opaque)
+                : AV_PIX_FMT_NONE;
+
+            for (const AVPixelFormat* p = pixFmts; p && *p != AV_PIX_FMT_NONE; ++p) {
+                if (targetHwFmt != AV_PIX_FMT_NONE && *p == targetHwFmt) {
+                    return *p;
+                }
+            }
+
+            // Fallback to first non-HW format if HW format isn't offered
+            for (const AVPixelFormat* p = pixFmts; p && *p != AV_PIX_FMT_NONE; ++p) {
+                if (*p == AV_PIX_FMT_NV12 || *p == AV_PIX_FMT_YUV420P) {
+                    return *p;
+                }
+            }
+            return pixFmts ? pixFmts[0] : AV_PIX_FMT_NONE;
+        }
+    }
+
+    bool OpenVideoDecoder(
+        const CodecID codecId,
+        const int width,
+        const int height,
+        const int fps,
+        const AVCodec*& outCodec,
+        AVCodecContext*& outCodecContext,
+        AVBufferRef*& outHwDeviceCtx,
+        AVPixelFormat& outHwPixFmt
+    ) {
+        outCodec = nullptr;
+        outCodecContext = nullptr;
+        outHwDeviceCtx = nullptr;
+        outHwPixFmt = AV_PIX_FMT_NONE;
+
+        const AVCodecID avCodecId = static_cast<AVCodecID>(codecId);
+        const AVCodec* decoder = avcodec_find_decoder(avCodecId);
+        if (!decoder) {
+            return false;
+        }
+
+        const std::vector<AVHWDeviceType> hwPriority = {
+#if defined(_WIN32)
+            AV_HWDEVICE_TYPE_D3D11VA,
+            AV_HWDEVICE_TYPE_DXVA2,
+            AV_HWDEVICE_TYPE_CUDA,
+#elif defined(__APPLE__)
+            AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+#else
+            AV_HWDEVICE_TYPE_VAAPI,
+            AV_HWDEVICE_TYPE_CUDA,
+            AV_HWDEVICE_TYPE_VULKAN,
+#endif
+        };
+
+        auto configureCommon = [&](AVCodecContext* ctx, const bool useHw) {
+            ctx->width = width;
+            ctx->height = height;
+            const int safeFps = std::max(1, fps);
+            ctx->framerate = {safeFps, 1};
+            ctx->time_base = {1, safeFps};
+            ctx->pkt_timebase = ctx->time_base;
+            ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+            ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+            if (!useHw) {
+                ctx->thread_count = 0;
+                ctx->thread_type = FF_THREAD_SLICE;
+            }
+        };
+
+        // Try platform hardware acceleration on the standard FFmpeg decoder first
+        for (const AVHWDeviceType hwType : hwPriority) {
+            AVPixelFormat matchedHwPixFmt = AV_PIX_FMT_NONE;
+            for (int i = 0;; ++i) {
+                const AVCodecHWConfig* hwCfg = avcodec_get_hw_config(decoder, i);
+                if (!hwCfg) break;
+                if ((hwCfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+                    hwCfg->device_type == hwType) {
+                    matchedHwPixFmt = hwCfg->pix_fmt;
+                    break;
+                }
+            }
+            if (matchedHwPixFmt == AV_PIX_FMT_NONE) {
+                continue;
+            }
+
+            AVBufferRef* hwDevCtx = nullptr;
+            if (av_hwdevice_ctx_create(&hwDevCtx, hwType, nullptr, nullptr, 0) < 0 || !hwDevCtx) {
+                continue;
+            }
+
+            AVCodecContext* ctx = avcodec_alloc_context3(decoder);
+            if (!ctx) {
+                av_buffer_unref(&hwDevCtx);
+                continue;
+            }
+
+            configureCommon(ctx, true);
+            outHwPixFmt = matchedHwPixFmt;
+            ctx->opaque = &outHwPixFmt;
+            ctx->get_format = SelectHardwarePixelFormat;
+            ctx->hw_device_ctx = av_buffer_ref(hwDevCtx);
+
+            if (avcodec_open2(ctx, decoder, nullptr) == 0) {
+                outCodec = decoder;
+                outCodecContext = ctx;
+                outHwDeviceCtx = hwDevCtx;
+                return true;
+            }
+
+            avcodec_free_context(&ctx);
+            av_buffer_unref(&hwDevCtx);
+            outHwPixFmt = AV_PIX_FMT_NONE;
+        }
+
+        // Fallback to software decoding on standard decoder
+        AVCodecContext* ctx = avcodec_alloc_context3(decoder);
+        if (!ctx) {
+            return false;
+        }
+        configureCommon(ctx, false);
+        if (avcodec_open2(ctx, decoder, nullptr) < 0) {
+            avcodec_free_context(&ctx);
+            return false;
+        }
+
+        outCodec = decoder;
+        outCodecContext = ctx;
+        return true;
+    }
+
     AVPixelFormat ToAVPixelFormat(const QVideoFrameFormat::PixelFormat format) {
         switch (format) {
             case QVideoFrameFormat::Format_RGBA8888:
@@ -440,6 +577,7 @@ namespace CameraUtilitiesLC {
             encoderPixelFormat
         );
     }
+#endif // !ANDROID_DEVICE
 
     bool IsH264ParameterSetNal(const uint8_t nalHeader) {
         const uint8_t nalType = nalHeader & 0x1F;
@@ -621,6 +759,7 @@ namespace CameraUtilitiesLC {
         return out;
     }
 
+#ifndef ANDROID_DEVICE
     std::vector<std::vector<uint8_t>> ExtractH264ParameterSets(const AVCodecContext* codecContext) {
         if (!codecContext || !codecContext->extradata || codecContext->extradata_size <= 0) {
             return {};
@@ -649,6 +788,7 @@ namespace CameraUtilitiesLC {
 
         return static_cast<uint8_t>((data[4] & 0x03) + 1);
     }
+#endif // !ANDROID_DEVICE
 
     bool UpsertH264ParameterSet(std::vector<std::vector<uint8_t>>& parameterSets, const uint8_t* data, const size_t size) {
         if (!data || size == 0 || !IsH264ParameterSetNal(data[0])) {
@@ -699,6 +839,7 @@ namespace CameraUtilitiesLC {
         return updated;
     }
 
+#ifndef ANDROID_DEVICE
     bool EnsureReusableFrameBuffer(AVFrame*& frame, const AVPixelFormat format, const int width, const int height) {
         if (width <= 0 || height <= 0 || format == AV_PIX_FMT_NONE) {
             return false;
@@ -731,4 +872,5 @@ namespace CameraUtilitiesLC {
 
         return av_frame_make_writable(frame) >= 0;
     }
+#endif // !ANDROID_DEVICE
 }

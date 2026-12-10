@@ -163,6 +163,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_MainService_nativ
     JNIEnv* env,
     jobject,
     const jobject encodedSample,
+    const jint offset,
     const jint size,
     const jint flags,
     const jlong ptsUs
@@ -173,13 +174,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_MainService_nativ
         module = g_frameTarget.lock();
     }
 
-    if (!module || !encodedSample || size <= 0) {
+    if (!module || !encodedSample || offset < 0 || size <= 0) {
         return;
     }
 
     const uint8_t* encodedData = static_cast<const uint8_t*>(env->GetDirectBufferAddress(encodedSample));
     const jlong capacity = env->GetDirectBufferCapacity(encodedSample);
-    if (!encodedData || capacity <= 0 || static_cast<jlong>(size) > capacity) {
+    if (!encodedData || capacity <= 0 || static_cast<jlong>(offset) + static_cast<jlong>(size) > capacity) {
         return;
     }
 
@@ -188,7 +189,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_LibreConnect_mobile_MainService_nativ
     ).count();
 
     std::vector<uint8_t> accessUnit = AcquireAccessUnitBuffer(static_cast<size_t>(size));
-    std::memcpy(accessUnit.data(), encodedData, static_cast<size_t>(size));
+    std::memcpy(accessUnit.data(), encodedData + offset, static_cast<size_t>(size));
 
     module->OnAndroidEncodedFrame(
         std::move(accessUnit),
@@ -254,26 +255,7 @@ QString NetworkCameraModule::QueryMainServiceCameraConfigurationsJson() {
     return response;
 }
 
-bool NetworkCameraModule::IsCameraFormatSupportedByCodec(const AVCodec* codec, const int width, const int height, const int requestedFps) {
-    if (!codec) {
-        return true;
-    }
-
-    const AVPixelFormat encoderPixelFormat = CameraUtilitiesLC::PickEncoderPixelFormat(codec, AV_PIX_FMT_YUV420P);
-    if (encoderPixelFormat == AV_PIX_FMT_NONE) {
-        return false;
-    }
-
-    return CameraUtilitiesLC::CanOpenEncoderWithFormat(
-        codec,
-        width,
-        height,
-        std::max(1, requestedFps),
-        encoderPixelFormat
-    );
-}
-
-std::vector<CameraSpecification> NetworkCameraModule::FetchCamerasSpecificationForCodec(const AVCodec* codec) {
+std::vector<CameraSpecification> NetworkCameraModule::FetchCamerasSpecification_Android() {
     const QString payload = QueryMainServiceCameraConfigurationsJson();
     if (payload.isEmpty()) {
         return {};
@@ -322,10 +304,6 @@ std::vector<CameraSpecification> NetworkCameraModule::FetchCamerasSpecificationF
             const int fps = std::max(1, formatObject.value("framerate").toInt(0));
 
             if (width <= 0 || height <= 0) {
-                continue;
-            }
-
-            if (!IsCameraFormatSupportedByCodec(codec, width, height, fps)) {
                 continue;
             }
 
@@ -531,21 +509,60 @@ void NetworkCameraModule::StopMainServiceCameraFrameReceiver() {
 }
 
 
+void NetworkCameraModule::RequestMainServiceCameraSyncFrame() {
+    AndroidContextProvider::WithJniEnv([](JNIEnv* jniEnv) {
+        jclass mainServiceClass = AndroidContextProvider::FindClass(jniEnv, "com/LibreConnect/mobile/MainService");
+        if (!mainServiceClass) {
+            return;
+        }
+        jmethodID method = jniEnv->GetStaticMethodID(mainServiceClass, "requestCameraSyncFrame", "()V");
+        if (method) {
+            jniEnv->CallStaticVoidMethod(mainServiceClass, method);
+        } else {
+            jniEnv->ExceptionClear();
+        }
+        jniEnv->DeleteLocalRef(mainServiceClass);
+        if (jniEnv->ExceptionCheck()) {
+            jniEnv->ExceptionClear();
+        }
+    });
+}
+
+void NetworkCameraModule::UpdateMainServiceCameraBitrate(const int32_t bitrateBps) {
+    AndroidContextProvider::WithJniEnv([bitrateBps](JNIEnv* jniEnv) {
+        jclass mainServiceClass = AndroidContextProvider::FindClass(jniEnv, "com/LibreConnect/mobile/MainService");
+        if (!mainServiceClass) {
+            return;
+        }
+        jmethodID method = jniEnv->GetStaticMethodID(mainServiceClass, "updateCameraBitrate", "(I)V");
+        if (method) {
+            jniEnv->CallStaticVoidMethod(mainServiceClass, method, static_cast<jint>(bitrateBps));
+        } else {
+            jniEnv->ExceptionClear();
+        }
+        jniEnv->DeleteLocalRef(mainServiceClass);
+        if (jniEnv->ExceptionCheck()) {
+            jniEnv->ExceptionClear();
+        }
+    });
+}
+
 int32_t NetworkCameraModule::ComputeTargetBitrate(const int width, const int height, const int fps) {
     const int64_t pixels = static_cast<int64_t>(std::max(1, width)) * static_cast<int64_t>(std::max(1, height));
     const int64_t safeFps = std::max(1, fps);
-    double targetBpp = 0.225;
-
+    // Wi-Fi-friendly real-time camera bitrate ladder (60-70% less bandwidth than before, preventing UDP bursts on budget phones):
+    // 480p30 ~0.9 Mbps, 720p30 ~2.0 Mbps, 1080p30 ~4.0 Mbps, 1080p60 ~6.5 Mbps, 4K30 HEVC ~10 Mbps
+    double targetBpp = 0.09;
     if (pixels > 2073600) {
-        // HEVC high-res streams are significantly more sensitive to packet loss/backpressure.
-        // Keep bitrate conservative to reduce RTP drops on typical Wi-Fi links.
-        targetBpp = 0.07;
+        targetBpp = 0.04; // HEVC >1080p
     } else if (pixels > 921600) {
-        targetBpp = 0.18;
+        targetBpp = (safeFps > 35) ? 0.055 : 0.065; // 1080p H.264
+    } else if (pixels > 307200) {
+        targetBpp = 0.075; // 720p H.264
     }
 
-    constexpr int64_t kMinBitrate = 2'000'000;
-    const int64_t kMaxBitrate = (pixels > 2073600) ? 20'000'000 : 35'000'000;
+    constexpr int64_t kMinBitrate = 600'000;
+    const int64_t kMaxBitrate = (pixels > 2073600) ? 10'000'000 : 8'000'000;
 
     const int64_t pixelsPerSecond = pixels * safeFps;
     const int64_t bitrate = std::llround(static_cast<double>(pixelsPerSecond) * targetBpp);
@@ -718,14 +735,29 @@ asio::awaitable<void> NetworkCameraModule::SendEncodedFrame(std::vector<uint8_t>
     }
 
     const uint32_t ts = stream->NextTimestamp();
-    const bool shouldSendCodecConfig = !isCodecConfigPacket && (!m_codecConfigSent || isKeyPacket) && !m_h264ParameterSets.empty();
-    const std::vector<std::vector<uint8_t>> codecConfigSnapshot = shouldSendCodecConfig
-        ? m_h264ParameterSets
-        : std::vector<std::vector<uint8_t>>{};
+    bool hasInBandParamSet = false;
+    for (const auto& nal : nalSpans) {
+        if (nal.size > 0) {
+            if (m_streamCodecId == CodecID::H264) {
+                if (CameraUtilitiesLC::IsH264ParameterSetNal(nal.data[0])) {
+                    hasInBandParamSet = true;
+                    break;
+                }
+            } else {
+                const uint8_t hevcType = static_cast<uint8_t>((nal.data[0] >> 1) & 0x3F);
+                if (hevcType >= 32 && hevcType <= 34) {
+                    hasInBandParamSet = true;
+                    break;
+                }
+            }
+        }
+    }
 
+    // Avoid duplicating SPS/PPS when MediaCodec already prepends them in-band (KEY_PREPEND_HEADER_TO_SYNC_FRAMES=1)
+    const bool shouldSendCodecConfig = !isCodecConfigPacket && !hasInBandParamSet && (!m_codecConfigSent || isKeyPacket) && !m_h264ParameterSets.empty();
     if (shouldSendCodecConfig) {
         bool sentAllConfig = true;
-        for (const auto& nal : codecConfigSnapshot) {
+        for (const auto& nal : m_h264ParameterSets) {
             if (!m_streamActive.load() || generation != m_streamGeneration.load()) {
                 sentAllConfig = false;
                 break;
@@ -746,6 +778,8 @@ asio::awaitable<void> NetworkCameraModule::SendEncodedFrame(std::vector<uint8_t>
         if (sentAllConfig && generation == m_streamGeneration.load()) {
             m_codecConfigSent = true;
         }
+    } else if (hasInBandParamSet && !isCodecConfigPacket) {
+        m_codecConfigSent = true;
     }
 
     if (isCodecConfigPacket) {

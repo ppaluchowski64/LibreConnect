@@ -85,9 +85,6 @@ struct VCamInstance;
 struct PushedFrame
 {
     std::vector<BYTE> data;
-    GUID format;
-    UINT width;
-    UINT height;
 };
 
 // Global state - maps CLSID string to camera instance
@@ -304,26 +301,12 @@ static bool OpenSharedMemory(const std::shared_ptr<VCamInstance>& instance) {
         return false;
     }
 
-    const SharedFrameHeader* sharedFrameHeaderView = static_cast<SharedFrameHeader*>(MapViewOfFile(
-        sharedFrameMapping,
-        FILE_MAP_READ,
-        0,
-        0,
-        sizeof(SharedFrameHeader))
-    );
-
-    if (!sharedFrameHeaderView) {
-        SetError(fmt::format("Opening shared frame header view failed ({})", GetLastError()).c_str(), instance->handle);
-        CloseHandle(sharedFrameMapping);
-        return false;
-    }
-
     void* sharedFrameView = MapViewOfFile(
         sharedFrameMapping,
         FILE_MAP_READ | FILE_MAP_WRITE,
         0,
         0,
-        frameSize + sizeof(SharedFrameHeader)
+        totalSize
     );
 
     if (!sharedFrameView) {
@@ -333,13 +316,14 @@ static bool OpenSharedMemory(const std::shared_ptr<VCamInstance>& instance) {
     }
 
     const HANDLE mutexMapping = OpenMutexW(
-    SYNCHRONIZE | MUTEX_MODIFY_STATE,
-        false,
+        SYNCHRONIZE | MUTEX_MODIFY_STATE,
+        FALSE,
         mutex.c_str()
     );
 
     if (!mutexMapping) {
         SetError(fmt::format("Opening shared mutex mapping failed ({})", GetLastError()).c_str(), instance->handle);
+        UnmapViewOfFile(sharedFrameView);
         CloseHandle(sharedFrameMapping);
         return false;
     }
@@ -816,7 +800,7 @@ extern "C++"
     }
 
     VCAMAPI_API bool HasCameraPendingExternalFrame(const GUID& clsid) {
-        const std::wstring clsid_str = GUID_ToStringW(clsid);
+        const std::wstring clsid_str = GUID_ToStringW_Simple(clsid);
         std::shared_ptr<VCamInstanceMinimal> instance;
 
         {
@@ -836,27 +820,28 @@ extern "C++"
     }
 
     VCAMAPI_API bool GetCameraExternalFrame(const GUID& clsid, PushedFrame& frame) {
-        const std::wstring clsid_str = GUID_ToStringW(clsid);
-        std::lock_guard<std::mutex> lock(g_cameraInstancesExternMutex);
-
-        if (!g_cameraInstancesExtern.contains(clsid_str)) {
-            return false;
+        const std::wstring clsid_str = GUID_ToStringW_Simple(clsid);
+        std::shared_ptr<VCamInstanceMinimal> instance;
+        {
+            std::lock_guard<std::mutex> lock(g_cameraInstancesExternMutex);
+            if (!g_cameraInstancesExtern.contains(clsid_str)) {
+                return false;
+            }
+            instance = g_cameraInstancesExtern.at(clsid_str);
         }
-
-        const std::shared_ptr<VCamInstanceMinimal> instance = g_cameraInstancesExtern.at(clsid_str);
 
         if (!HasCameraPendingExternalFrame(instance)) {
             return false;
         }
 
-        frame.data.resize(instance->frameSize);
+        if (frame.data.size() != instance->frameSize) {
+            frame.data.resize(instance->frameSize);
+        }
 
         const DWORD waitResult = WaitForSingleObject(instance->sharedMutexMapping, 100);
         if (waitResult != WAIT_OBJECT_0) {
             return false;
         }
-
-        OutputDebugStringA(std::to_string(instance->sharedFrameHeader->frameVersion).c_str());
 
         std::memcpy(frame.data.data(), instance->sharedFrameData, instance->frameSize);
         ReleaseMutex(instance->sharedMutexMapping);

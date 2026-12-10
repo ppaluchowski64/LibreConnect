@@ -13,7 +13,7 @@
 #include <asio.hpp>
 #include <asio/co_spawn.hpp>
 
-constexpr uint32_t kMaxQueuedFrameJobs = 8;
+constexpr uint32_t kMaxQueuedFrameJobs = 3;
 constexpr uint32_t kBackpressureLogEvery = 120;
 constexpr int64_t kPerfLogIntervalUs = 5'000'000;
 
@@ -232,9 +232,16 @@ bool NetworkCameraModule::TryReserveFrameSlot(const char* sourceTag) {
     uint32_t current = m_inFlightSendFrames.load(std::memory_order_relaxed);
     while (true) {
         if (current >= kMaxQueuedFrameJobs) {
-            m_waitForKeyframeAfterDrop.store(true, std::memory_order_relaxed);
+            const bool firstDrop = !m_waitForKeyframeAfterDrop.exchange(true, std::memory_order_acq_rel);
             const uint32_t dropped = m_droppedFramesBackpressure.fetch_add(1, std::memory_order_relaxed) + 1;
             NoteDropBackpressure();
+#ifdef ANDROID_DEVICE
+            if (firstDrop) {
+                RequestMainServiceCameraSyncFrame();
+            }
+#else
+            (void)firstDrop;
+#endif
             if ((dropped % kBackpressureLogEvery) == 1) {
                 Debug::LogWarning(
                     "NetworkCameraModule: Dropping frame due to backpressure (source={}, queued={}, dropped={})",
@@ -304,19 +311,19 @@ void NetworkCameraModule::EnableResponseCallbacks() {
         Enable();
     });
 
-    ConnectionManager::AddResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_REQUEST_CAMERAS_SPECIFICATION_LIST , [instance, this](PC_Package&& package) mutable {
+    ConnectionManager::AddResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_REQUEST_CAMERAS_SPECIFICATION_LIST, [instance, this](PC_Package&& package) mutable {
         Debug::Log("NetworkCameraModule: REQUEST_CAMERAS_SPECIFICATION_LIST");
         const size_t requestID = package->GetValue<size_t>();
+#ifdef ANDROID_DEVICE
+        std::vector<CameraSpecification> specifications = FetchCamerasSpecification_Android();
+#else
         const AVCodec* codec = GetEncoderCodec(CodecID::H264);
         std::vector<CameraSpecification> specifications = FetchCamerasSpecificationForCodec(codec);
         if (specifications.empty()) {
             Debug::LogWarning("Encoder-filtered camera format list is empty, falling back to raw camera formats");
-#ifdef ANDROID_DEVICE
-            specifications = FetchCamerasSpecificationForCodec(nullptr);
-#else
             specifications = FetchCamerasSpecification();
-#endif
         }
+#endif
 
         ConnectionManager::SendRequestResponse(
             requestID,
@@ -361,6 +368,27 @@ void NetworkCameraModule::EnableResponseCallbacks() {
     ConnectionManager::AddResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_STATE_CHANGED, [instance, this](PC_Package&& package) mutable {
        m_peerModuleEnabled.store(package->GetValue<bool>());
     });
+
+    ConnectionManager::AddResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_REQUEST_KEYFRAME, [instance, this](PC_Package&&) mutable {
+        if (!m_streamActive.load()) {
+            return;
+        }
+#ifdef ANDROID_DEVICE
+        RequestMainServiceCameraSyncFrame();
+#endif
+    });
+
+    ConnectionManager::AddResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_SET_BITRATE, [instance, this](PC_Package&& package) mutable {
+        if (!m_streamActive.load()) {
+            return;
+        }
+        const int32_t targetBitrate = package->GetValue<int32_t>();
+#ifdef ANDROID_DEVICE
+        UpdateMainServiceCameraBitrate(targetBitrate);
+#else
+        (void)targetBitrate;
+#endif
+    });
 }
 
 void NetworkCameraModule::DisableResponseCallbacks() {
@@ -371,6 +399,8 @@ void NetworkCameraModule::DisableResponseCallbacks() {
     ConnectionManager::RemoveResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_ENABLE);
     ConnectionManager::RemoveResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_PORT_INFO);
     ConnectionManager::RemoveResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_STATE_CHANGED);
+    ConnectionManager::RemoveResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_REQUEST_KEYFRAME);
+    ConnectionManager::RemoveResponseHandler(PC_PackageType::NETWORK_CAMERA_MODULE_SET_BITRATE);
 }
 
 void NetworkCameraModule::OnInitialize() {
