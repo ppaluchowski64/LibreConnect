@@ -1,12 +1,14 @@
 #include "FileUtils.h"
 #include "FileEntry.h"
 
-#include <optional>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
-#include <unordered_set>
+#include <optional>
+#include <string_view>
+#include <unordered_map>
 
 #ifdef __linux__
     #include <unistd.h>
@@ -15,85 +17,113 @@
     #include <linux/stat.h>
 #endif
 
-std::optional<FileType> DetectFileType(const std::filesystem::path& path) {
-    if (std::filesystem::is_directory(path))
+namespace {
+const std::unordered_map<std::string_view, FileType>& ExtensionTypeMap() {
+    static const std::unordered_map<std::string_view, FileType> kMap = {
+        // Text
+        {"txt", FileType::Text}, {"log", FileType::Text}, {"md", FileType::Text},
+        {"markdown", FileType::Text}, {"csv", FileType::Text}, {"tsv", FileType::Text},
+        {"json", FileType::Text}, {"xml", FileType::Text}, {"yaml", FileType::Text},
+        {"yml", FileType::Text}, {"ini", FileType::Text}, {"cfg", FileType::Text},
+        {"rtf", FileType::Text}, {"html", FileType::Text}, {"htm", FileType::Text},
+        {"sgml", FileType::Text}, {"tex", FileType::Text}, {"adoc", FileType::Text},
+        {"rst", FileType::Text},
+        // Image
+        {"png", FileType::Image}, {"jpg", FileType::Image}, {"jpeg", FileType::Image},
+        {"bmp", FileType::Image}, {"gif", FileType::Image}, {"tiff", FileType::Image},
+        {"tif", FileType::Image}, {"webp", FileType::Image}, {"svg", FileType::Image},
+        {"ico", FileType::Image}, {"heic", FileType::Image}, {"heif", FileType::Image},
+        {"raw", FileType::Image}, {"cr2", FileType::Image}, {"nef", FileType::Image},
+        {"orf", FileType::Image}, {"arw", FileType::Image}, {"psd", FileType::Image},
+        {"xcf", FileType::Image}, {"ai", FileType::Image}, {"eps", FileType::Image},
+        {"dng", FileType::Image}, {"ppm", FileType::Image}, {"pgm", FileType::Image},
+        {"pbm", FileType::Image}, {"pcx", FileType::Image}, {"tga", FileType::Image},
+        {"exr", FileType::Image}, {"hdr", FileType::Image},
+        // Video
+        {"mp4", FileType::Video}, {"mkv", FileType::Video}, {"mov", FileType::Video},
+        {"avi", FileType::Video}, {"wmv", FileType::Video}, {"flv", FileType::Video},
+        {"webm", FileType::Video}, {"mpeg", FileType::Video}, {"mpg", FileType::Video},
+        {"3gp", FileType::Video}, {"m4v", FileType::Video}, {"ts", FileType::Video},
+        {"mts", FileType::Video}, {"m2ts", FileType::Video}, {"vob", FileType::Video},
+        {"f4v", FileType::Video}, {"mxf", FileType::Video}, {"ogv", FileType::Video},
+        {"rm", FileType::Video}, {"rmvb", FileType::Video}, {"asf", FileType::Video},
+        {"divx", FileType::Video}, {"xvid", FileType::Video}, {"flv1", FileType::Video},
+        {"movx", FileType::Video}, {"mjpeg", FileType::Video},
+        // Audio
+        {"mp3", FileType::Audio}, {"wav", FileType::Audio}, {"ogg", FileType::Audio},
+        {"flac", FileType::Audio}, {"aac", FileType::Audio}, {"m4a", FileType::Audio},
+        {"wma", FileType::Audio}, {"opus", FileType::Audio}, {"amr", FileType::Audio},
+        {"aiff", FileType::Audio}, {"alac", FileType::Audio}, {"mid", FileType::Audio},
+        {"midi", FileType::Audio}, {"caf", FileType::Audio}, {"dsf", FileType::Audio},
+        {"dff", FileType::Audio}, {"pcm", FileType::Audio}, {"ra", FileType::Audio},
+        {"mp2", FileType::Audio}, {"ac3", FileType::Audio}, {"eac3", FileType::Audio},
+        {"wv", FileType::Audio}, {"tta", FileType::Audio},
+        // Document
+        {"pdf", FileType::Document}, {"doc", FileType::Document}, {"docx", FileType::Document},
+        {"odt", FileType::Document}, {"xls", FileType::Document}, {"xlsx", FileType::Document},
+        {"ods", FileType::Document}, {"ppt", FileType::Document}, {"pptx", FileType::Document},
+        {"odp", FileType::Document}, {"epub", FileType::Document}, {"djvu", FileType::Document},
+        {"cbz", FileType::Document}, {"cbr", FileType::Document}, {"opf", FileType::Document},
+        {"xps", FileType::Document}, {"pages", FileType::Document}, {"numbers", FileType::Document},
+        {"key", FileType::Document}, {"vsdx", FileType::Document}, {"odg", FileType::Document},
+        {"odf", FileType::Document}, {"fods", FileType::Document}, {"sxc", FileType::Document},
+        {"sxi", FileType::Document}, {"dox", FileType::Document}, {"mobi", FileType::Document},
+        {"lit", FileType::Document}, {"azw", FileType::Document}, {"azw3", FileType::Document},
+        {"cbt", FileType::Document}, {"cba", FileType::Document},
+        // Archive
+        {"zip", FileType::Archive}, {"rar", FileType::Archive}, {"7z", FileType::Archive},
+        {"tar", FileType::Archive}, {"gz", FileType::Archive}, {"bz2", FileType::Archive},
+        {"xz", FileType::Archive}, {"tgz", FileType::Archive}, {"iso", FileType::Archive},
+        {"cab", FileType::Archive}, {"ar", FileType::Archive}, {"lz", FileType::Archive},
+        {"lzma", FileType::Archive}, {"z", FileType::Archive}, {"jar", FileType::Archive},
+        {"war", FileType::Archive}, {"ear", FileType::Archive}, {"cpio", FileType::Archive},
+        {"shar", FileType::Archive}, {"ace", FileType::Archive}, {"uue", FileType::Archive},
+        {"bz", FileType::Archive}, {"xz2", FileType::Archive},
+        // Executable
+        {"exe", FileType::Executable}, {"dll", FileType::Executable}, {"so", FileType::Executable},
+        {"dylib", FileType::Executable}, {"bin", FileType::Executable}, {"o", FileType::Executable},
+        {"obj", FileType::Executable}, {"wasm", FileType::Executable}, {"out", FileType::Executable},
+        {"app", FileType::Executable}, {"elf", FileType::Executable}, {"a", FileType::Executable},
+        {"lib", FileType::Executable}, {"dmg", FileType::Executable}, {"msi", FileType::Executable},
+        {"vxd", FileType::Executable}, {"sys", FileType::Executable}, {"drv", FileType::Executable},
+        {"ipa", FileType::Executable}, {"apk", FileType::Executable}, {"x", FileType::Executable},
+        {"deb", FileType::Executable}, {"rpm", FileType::Executable}, {"bat", FileType::Executable},
+        {"cmd", FileType::Executable}, {"sh", FileType::Executable},
+    };
+    return kMap;
+}
+}
+
+FileType DetectFileTypeFromName(const std::string_view filename, const bool isDirectory) {
+    if (isDirectory) {
         return FileType::Directory;
-
-    const auto dotExt = path.extension().string();
-    if (dotExt.empty())
-        return FileType::Unknown;
-
-    std::string ext = dotExt.substr(1);
-    for (char& c : ext) {
-        c = std::tolower(static_cast<unsigned char>(c));
     }
 
-    static const std::unordered_set<std::string> TEXT = {
-        "txt", "log", "md", "markdown", "csv", "tsv", "json",
-        "xml", "yaml", "yml", "ini", "cfg", "rtf", "html", "htm",
-        "sgml", "tex", "adoc", "rst"
-    };
+    const size_t dotPos = filename.rfind('.');
+    if (dotPos == std::string_view::npos || dotPos == 0 || dotPos + 1 >= filename.size()) {
+        return FileType::Unknown;
+    }
 
-    static const std::unordered_set<std::string> IMAGE = {
-        "png", "jpg", "jpeg", "bmp", "gif", "tiff", "tif",
-        "webp", "svg", "ico", "heic", "heif", "raw", "cr2",
-        "nef", "orf", "arw", "psd", "xcf", "ai", "eps",
-        "dng", "ppm", "pgm", "pbm", "pcx", "tga", "exr",
-        "hdr"
-    };
+    const std::string_view rawExt = filename.substr(dotPos + 1);
+    if (rawExt.size() > 16) {
+        return FileType::Unknown;
+    }
 
-    static const std::unordered_set<std::string> VIDEO = {
-        "mp4", "mkv", "mov", "avi", "wmv", "flv", "webm",
-        "mpeg", "mpg", "3gp", "m4v", "ts", "mts", "m2ts",
-        "vob", "f4v", "mxf", "ogv", "rm", "rmvb", "asf",
-        "divx", "xvid", "flv1", "movx", "mjpeg"
-    };
+    std::array<char, 16> lowerBuf{};
+    for (size_t i = 0; i < rawExt.size(); ++i) {
+        lowerBuf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(rawExt[i])));
+    }
 
-    static const std::unordered_set<std::string> AUDIO = {
-        "mp3", "wav", "ogg", "flac", "aac", "m4a", "wma",
-        "opus", "amr", "aiff", "alac", "mid", "midi", "caf",
-        "dsf", "dff", "pcm", "ra", "mp2", "ac3", "eac3",
-        "wv", "tta"
-    };
+    const std::string_view lowerExt(lowerBuf.data(), rawExt.size());
+    const auto& map = ExtensionTypeMap();
+    const auto it = map.find(lowerExt);
+    return (it != map.end()) ? it->second : FileType::Unknown;
+}
 
-    static const std::unordered_set<std::string> DOCUMENT = {
-        "pdf", "doc", "docx", "odt", "xls", "xlsx", "ods",
-        "ppt", "pptx", "odp", "epub", "djvu", "cbz", "cbr",
-        "opf", "xps", "pages", "numbers", "key", "vsdx", "odg",
-        "odf", "fods", "sxc", "sxi", "dox", "mobi", "lit",
-        "azw", "azw3", "cbt", "cba"
-    };
-
-    static const std::unordered_set<std::string> ARCHIVE = {
-        "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
-        "tgz", "iso", "cab", "ar", "lz", "lzma", "z",
-        "jar", "war", "ear", "cpio", "shar", "ace", "uue",
-        "bz", "xz2"
-    };
-
-    static const std::unordered_set<std::string> EXECUTABLE = {
-        "exe", "dll", "so", "dylib", "bin", "o", "obj",
-        "wasm", "out", "app", "elf", "a", "lib", "dmg",
-        "msi", "vxd", "sys", "drv", "ipa", "apk", "x",
-        "deb", "rpm", "bat", "cmd", "sh"
-    };
-
-    if (TEXT.contains(ext))
-        return FileType::Text;
-    if (IMAGE.contains(ext))
-        return FileType::Image;
-    if (VIDEO.contains(ext))
-        return FileType::Video;
-    if (AUDIO.contains(ext))
-        return FileType::Audio;
-    if (DOCUMENT.contains(ext))
-        return FileType::Document;
-    if (ARCHIVE.contains(ext))
-        return FileType::Archive;
-    if (EXECUTABLE.contains(ext))
-        return FileType::Executable;
-
-    return FileType::Unknown;
+std::optional<FileType> DetectFileType(const std::filesystem::path& path) {
+    std::error_code ec;
+    const bool isDir = std::filesystem::is_directory(path, ec) && !ec;
+    return DetectFileTypeFromName(path.filename().string(), isDir);
 }
 
 // Placeholder for implementation of the function to calculate directory size

@@ -12,6 +12,7 @@
 #include <future>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace
 {
@@ -20,8 +21,11 @@ constexpr const char* CLIPBOARD_TEMP_CATEGORY = "clipboard";
 constexpr const char* DRAG_TEMP_CATEGORY = "drag";
 constexpr const char* OPEN_TEMP_CATEGORY = "open";
 constexpr const char* ICON_TEMP_CATEGORY = "icons";
+constexpr size_t MAX_DESKTOP_ICON_CACHE_ENTRIES = 1024;
 std::mutex g_incomingPostDirectoryMutex;
 std::filesystem::path g_incomingPostDirectory;
+std::mutex g_iconCacheMutex;
+std::unordered_map<std::string, std::filesystem::path> g_iconPathCache;
 
 std::filesystem::path EnsureFileShareTempRoot()
 {
@@ -541,12 +545,22 @@ asio::awaitable<void> FileShareModule::OpenEntryAwaitable(const FileEntry entry)
 asio::awaitable<void> FileShareModule::FetchEntryIconAwaitable(const FileEntry entry, const FileIconDensity density) {
     const std::string path = entry.GetPath().has_value() ? entry.GetPath().value() : std::string();
     const std::string name = entry.GetName().has_value() ? entry.GetName().value() : std::string();
-    Debug::Log(
-        "FileShareModule: FetchEntryIconAwaitable start. Path: {}, Name: {}, Density: {}",
-        path,
-        name,
-        static_cast<int>(density)
-    );
+    const int64_t modTime = entry.GetLastModTime().value_or(0);
+    const std::string cacheKey = fmt::format("{}/{}|{}|{}", path, name, modTime, static_cast<int>(density));
+
+    {
+        std::lock_guard<std::mutex> lock(g_iconCacheMutex);
+        const auto it = g_iconPathCache.find(cacheKey);
+        if (it != g_iconPathCache.end()) {
+            std::error_code ec;
+            if (std::filesystem::exists(it->second, ec) && !ec) {
+                const std::unique_ptr<QEvent> event = std::make_unique<FetchEntryIconResultEvent>(entry, it->second, true);
+                ConnectionManager::SendEvent(event);
+                co_return;
+            }
+            g_iconPathCache.erase(it);
+        }
+    }
 
     const std::optional<PC_Package> response = co_await ConnectionManager::SendRequest(PC_PackageType::FILE_SHARE_FETCH_ENTRY_ICON_REQUEST, FileEntry(entry), density);
     if (!response) {
@@ -557,9 +571,7 @@ asio::awaitable<void> FileShareModule::FetchEntryIconAwaitable(const FileEntry e
     }
 
     const std::vector<uint8_t> iconBuffer = response.value()->GetValue<std::vector<uint8_t>>();
-    Debug::Log("FileShareModule: FetchEntryIcon response received. Bytes: {}", iconBuffer.size());
     if (iconBuffer.empty()) {
-        Debug::LogWarning("FileShareModule: FetchEntryIcon returned no icon data");
         const std::unique_ptr<QEvent> event = std::make_unique<FetchEntryIconResultEvent>(entry, std::filesystem::path{}, false);
         ConnectionManager::SendEvent(event);
         co_return;
@@ -573,7 +585,8 @@ asio::awaitable<void> FileShareModule::FetchEntryIconAwaitable(const FileEntry e
         co_return;
     }
 
-    std::filesystem::path entryDestination = iconDirectory / fmt::format("{}.png", name);
+    const bool isJpeg = iconBuffer.size() >= 2 && iconBuffer[0] == 0xFF && iconBuffer[1] == 0xD8;
+    std::filesystem::path entryDestination = iconDirectory / fmt::format("{}.{}", name, isJpeg ? "jpg" : "png");
 
     {
         std::ofstream stream(entryDestination, std::ios::binary);
@@ -594,7 +607,14 @@ asio::awaitable<void> FileShareModule::FetchEntryIconAwaitable(const FileEntry e
         }
     }
 
-    Debug::Log("FileShareModule: FetchEntryIcon saved icon to {}", entryDestination.string());
+    {
+        std::lock_guard<std::mutex> lock(g_iconCacheMutex);
+        if (g_iconPathCache.size() >= MAX_DESKTOP_ICON_CACHE_ENTRIES) {
+            g_iconPathCache.clear();
+        }
+        g_iconPathCache.insert_or_assign(cacheKey, entryDestination);
+    }
+
     const std::unique_ptr<QEvent> event = std::make_unique<FetchEntryIconResultEvent>(entry, entryDestination, true);
     ConnectionManager::SendEvent(event);
 }

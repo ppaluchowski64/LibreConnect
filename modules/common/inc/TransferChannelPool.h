@@ -39,6 +39,8 @@ private:
     void ClearReservations() const;
     bool IsReserved(size_t index) const;
     std::shared_ptr<void> TryReserve(size_t index) const;
+    void NotifyWaiters() const;
+    asio::awaitable<void> WaitForSignal(std::chrono::steady_clock::duration maxWait) const;
 
     static TransferChannelPool* s_instance;
     static std::atomic<ConnectionState> s_connectionState;
@@ -50,6 +52,8 @@ private:
     std::atomic<bool> m_waitingForConnections{false};
     mutable std::mutex m_incomingPostReservationMutex;
     mutable std::unordered_set<size_t> m_reservedIncomingPostChannels;
+    mutable std::mutex m_waitersMutex;
+    mutable std::vector<std::weak_ptr<asio::steady_timer>> m_waiters;
 };
 
 #endif //TRANSFER_CHANNEL_POOL_H

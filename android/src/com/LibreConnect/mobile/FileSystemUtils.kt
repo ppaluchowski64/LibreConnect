@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.DisplayMetrics
+import android.util.LruCache
 import android.util.Size
 import android.webkit.MimeTypeMap
 import android.widget.Toast
@@ -21,6 +22,14 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 object FileSystemUtils {
+    private const val MAX_THUMB_PX = 128
+    private const val JPEG_QUALITY = 75
+    private const val ICON_CACHE_BYTES = 4 * 1024 * 1024 // 4 MB encoded icon/thumbnail cache
+
+    private val encodedIconCache = object : LruCache<String, ByteArray>(ICON_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+
     @JvmStatic
     fun shareLogs(context: Context) {
         val storageDir = context.getExternalFilesDir(null) ?: context.filesDir
@@ -29,7 +38,7 @@ object FileSystemUtils {
             .filter { it.isFile && it.extension.equals("log", ignoreCase = true) }
             .toList()
 
-        if (logFiles.isNullOrEmpty()) {
+        if (logFiles.isEmpty()) {
             Toast.makeText(context, context.getString(R.string.no_logs_found), Toast.LENGTH_SHORT).show()
             return
         }
@@ -43,7 +52,7 @@ object FileSystemUtils {
                     file
                 )
                 uris.add(contentUri)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 // Skip if couldn't get URI
             }
         }
@@ -66,42 +75,71 @@ object FileSystemUtils {
 
     @JvmStatic
     fun getFileIconAsPngBytes(context: Context, filePath: String, density: Int): ByteArray? {
-        val bitmap = getFileIcon(context, filePath, density) ?: return null
-
-        return ByteArrayOutputStream().use { stream ->
-            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream) || stream.size() == 0) {
-                null
-            } else {
-                stream.toByteArray()
-            }
-        }
-    }
-
-    private fun getFileIcon(context: Context, filePath: String, density: Int): Bitmap? {
         val file = File(filePath)
         if (!file.exists()) return null
 
-        val pm = context.packageManager
+        val extension = file.extension.lowercase()
+        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "*/*"
+        val isMediaThumbnail = mimeType.startsWith("image/") || mimeType.startsWith("video/")
+        val isApk = extension == "apk"
 
-        if (filePath.endsWith(".apk", ignoreCase = true)) {
+        val cacheKey = if (isMediaThumbnail || isApk) {
+            "file:$filePath:${file.lastModified()}:$density"
+        } else {
+            "mime:$mimeType:$density"
+        }
+
+        encodedIconCache.get(cacheKey)?.let { return it }
+
+        val bitmap = getFileIcon(context, file, filePath, mimeType, isMediaThumbnail, isApk, density) ?: return null
+        val bytes = try {
+            val format = if (isMediaThumbnail) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
+            val quality = if (isMediaThumbnail) JPEG_QUALITY else 100
+            ByteArrayOutputStream().use { stream ->
+                if (!bitmap.compress(format, quality, stream) || stream.size() == 0) {
+                    null
+                } else {
+                    stream.toByteArray()
+                }
+            }
+        } finally {
+            if (!bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+
+        if (bytes != null) {
+            encodedIconCache.put(cacheKey, bytes)
+        }
+        return bytes
+    }
+
+    private fun getFileIcon(
+        context: Context,
+        file: File,
+        filePath: String,
+        mimeType: String,
+        isMediaThumbnail: Boolean,
+        isApk: Boolean,
+        density: Int
+    ): Bitmap? {
+        val pm = context.packageManager
+        val thumbSize = getThumbnailSize(context, density)
+
+        if (isApk) {
             val pi = pm.getPackageArchiveInfo(filePath, 0)
             if (pi != null) {
                 pi.applicationInfo.sourceDir = filePath
                 pi.applicationInfo.publicSourceDir = filePath
                 val drawable = pm.getResourcesForApplication(pi.applicationInfo)
                     .getDrawableForDensity(pi.applicationInfo.icon, density, null)
-                if (drawable != null) return drawableToBitmap(drawable)
+                if (drawable != null) return drawableToBitmap(drawable, thumbSize)
             }
             return null
         }
 
-        val extension = file.extension.lowercase()
-        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "*/*"
-
-        if (mimeType.startsWith("image/") || mimeType.startsWith("video/")) {
+        if (isMediaThumbnail) {
             return try {
-                val thumbSize = getThumbnailSize(context, density)
-
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val size = Size(thumbSize, thumbSize)
                     if (mimeType.startsWith("image/")) {
@@ -114,9 +152,16 @@ object FileSystemUtils {
                 } else {
                     @Suppress("DEPRECATION")
                     val thumbnail = ThumbnailUtils.createVideoThumbnail(filePath, MediaStore.Video.Thumbnails.MINI_KIND)
-                    thumbnail?.let { ThumbnailUtils.extractThumbnail(it, thumbSize, thumbSize) }
+                    thumbnail?.let {
+                        ThumbnailUtils.extractThumbnail(
+                            it,
+                            thumbSize,
+                            thumbSize,
+                            ThumbnailUtils.OPTIONS_RECYCLE_INPUT
+                        )
+                    }
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             }
         }
@@ -130,7 +175,7 @@ object FileSystemUtils {
             val appInfo = resolveInfo.activityInfo.applicationInfo
             val drawable = pm.getResourcesForApplication(appInfo)
                 .getDrawableForDensity(appInfo.icon, density, null)
-            if (drawable != null) return drawableToBitmap(drawable)
+            if (drawable != null) return drawableToBitmap(drawable, thumbSize)
         }
 
         return null
@@ -138,7 +183,7 @@ object FileSystemUtils {
 
     private fun getThumbnailSize(context: Context, density: Int): Int {
         val targetDensity = if (density > 0) density else context.resources.displayMetrics.densityDpi
-        return maxOf(1, (targetDensity * 48) / DisplayMetrics.DENSITY_MEDIUM)
+        return ((targetDensity * 48) / DisplayMetrics.DENSITY_MEDIUM).coerceIn(32, MAX_THUMB_PX)
     }
 
     private fun getSafeImageThumbnailPreQ(filePath: String, reqWidth: Int, reqHeight: Int): Bitmap? {
@@ -159,11 +204,18 @@ object FileSystemUtils {
         options.inSampleSize = inSampleSize
 
         val bitmap = BitmapFactory.decodeFile(filePath, options) ?: return null
-        return ThumbnailUtils.extractThumbnail(bitmap, reqWidth, reqHeight)
+        return ThumbnailUtils.extractThumbnail(
+            bitmap,
+            reqWidth,
+            reqHeight,
+            ThumbnailUtils.OPTIONS_RECYCLE_INPUT
+        )
     }
 
-    private fun drawableToBitmap(drawable: Drawable): Bitmap {
-        val bitmap = createBitmap(drawable.intrinsicWidth, drawable.intrinsicHeight)
+    private fun drawableToBitmap(drawable: Drawable, fallbackSize: Int): Bitmap {
+        val width = if (drawable.intrinsicWidth > 0) minOf(drawable.intrinsicWidth, MAX_THUMB_PX) else fallbackSize
+        val height = if (drawable.intrinsicHeight > 0) minOf(drawable.intrinsicHeight, MAX_THUMB_PX) else fallbackSize
+        val bitmap = createBitmap(width, height)
         val canvas = Canvas(bitmap)
         drawable.setBounds(0, 0, canvas.width, canvas.height)
         drawable.draw(canvas)

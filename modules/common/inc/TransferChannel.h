@@ -41,6 +41,8 @@ public:
     using FileSink = std::function<asio::awaitable<void>(std::span<const uint8_t>)>;
     asio::awaitable<void> ReceiveFileData(size_t expectedSize, FileSink sink);
 
+    void SetEventCallback(std::function<void()> callback);
+
 private:
     friend class TransferChannelTestAccess;
     IOContextStrand m_strand;
@@ -55,6 +57,9 @@ private:
     asio::awaitable<void> CoReceiveDirectoryEntries(std::vector<FileEntry>& entries);
     asio::awaitable<void> CoReceiveFileData(size_t expectedSize, FileSink sink);
     asio::awaitable<void> CleanupConnection();
+    void EnsureInBuffer();
+    void EnsureOutBuffer();
+    void NotifyEvent() const;
     struct FileHeader {
         std::string relativePath;
         size_t fileSize;
@@ -65,7 +70,7 @@ private:
         size_t GetSerializedSize() const;
     };
 
-    asio::awaitable<bool> Send(std::filesystem::path file);
+    asio::awaitable<bool> Send(std::filesystem::path file, size_t knownFileSize = 0, bool hasKnownFileSize = false);
     asio::awaitable<bool> Receive(std::filesystem::path destination, size_t length);
 
     asio::awaitable<bool> SendBuffer(size_t size);
@@ -75,6 +80,8 @@ private:
     std::shared_ptr<SSLContext_> m_sslContext;
     std::vector<uint8_t> m_bufferIn;
     std::vector<uint8_t> m_bufferOut;
+    mutable std::mutex m_callbackMutex;
+    std::function<void()> m_eventCallback;
     std::atomic<size_t> m_progress{0};
     std::atomic<size_t> m_currentFileProgress{0};
     std::atomic<size_t> m_currentFileSize{0};

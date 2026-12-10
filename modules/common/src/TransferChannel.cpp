@@ -56,7 +56,37 @@ asio::awaitable<void> DrainSocketBytes(SSLSocket& socket, std::vector<uint8_t>& 
 }
 }
 
-TransferChannel::TransferChannel() : m_strand(asio::make_strand(ThreadPool::GetContext())), m_socket(nullptr), m_bufferIn(TRANSFER_BUFFER_SIZE), m_bufferOut(TRANSFER_BUFFER_SIZE) {}
+TransferChannel::TransferChannel()
+    : m_strand(asio::make_strand(ThreadPool::GetContext()))
+    , m_socket(nullptr) {}
+
+void TransferChannel::SetEventCallback(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(m_callbackMutex);
+    m_eventCallback = std::move(callback);
+}
+
+void TransferChannel::NotifyEvent() const {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lock(m_callbackMutex);
+        cb = m_eventCallback;
+    }
+    if (cb) {
+        cb();
+    }
+}
+
+void TransferChannel::EnsureInBuffer() {
+    if (m_bufferIn.size() < TRANSFER_BUFFER_SIZE) {
+        m_bufferIn.resize(TRANSFER_BUFFER_SIZE);
+    }
+}
+
+void TransferChannel::EnsureOutBuffer() {
+    if (m_bufferOut.size() < TRANSFER_BUFFER_SIZE) {
+        m_bufferOut.resize(TRANSFER_BUFFER_SIZE);
+    }
+}
 
 asio::awaitable<void> TransferChannel::Connect(TCPEndpoint endpoint) {
     return asio::co_spawn(m_strand, CoConnect(endpoint), asio::use_awaitable);
@@ -128,13 +158,15 @@ asio::awaitable<void> TransferChannel::CoConnect(TCPEndpoint endpoint) {
 
         co_await CleanupConnection();
         const std::shared_ptr<SSLSocket> socket = std::make_shared<SSLSocket>(m_strand, *m_sslContext);
-        std::atomic_store(&m_socket, socket);
+        m_socket = socket;
 
         co_await asio::async_connect(socket->lowest_layer(), std::initializer_list<TCPEndpoint>{endpoint}, asio::use_awaitable);
+        ConfigureLowLatencyTcpSocket(socket->lowest_layer());
         co_await socket->async_handshake(SSLStreamBase::client, asio::use_awaitable);
 
         Debug::Log("Accepted TLS connection to {}:{}", socket->lowest_layer().remote_endpoint().address().to_string(), socket->lowest_layer().remote_endpoint().port());
         m_connectionState.store(ConnectionState::CONNECTED);
+        NotifyEvent();
 
     } catch (std::system_error& error) {
         HandleAsioError(error.code());
@@ -152,10 +184,10 @@ asio::awaitable<void> TransferChannel::CoSeek(AwaitableFlag& flag, uint16_t& por
 
         co_await CleanupConnection();
         const std::shared_ptr<SSLSocket> socket = std::make_shared<SSLSocket>(m_strand, *m_sslContext);
-        std::atomic_store(&m_socket, socket);
+        m_socket = socket;
 
         const std::shared_ptr<TCPAcceptor> acceptor = std::make_shared<TCPAcceptor>(m_strand);
-        std::atomic_store(&m_acceptor, acceptor);
+        m_acceptor = acceptor;
         asio::ip::tcp::endpoint endpoint(asio::ip::tcp::v4(), 0);
 
         acceptor->open(endpoint.protocol());
@@ -167,10 +199,12 @@ asio::awaitable<void> TransferChannel::CoSeek(AwaitableFlag& flag, uint16_t& por
         flag.Signal();
 
         co_await acceptor->async_accept(socket->lowest_layer(), asio::use_awaitable);
+        ConfigureLowLatencyTcpSocket(socket->lowest_layer());
         co_await socket->async_handshake(SSLStreamBase::server, asio::use_awaitable);
 
         Debug::Log("Accepted TLS connection to {}:{}", socket->lowest_layer().remote_endpoint().address().to_string(), socket->lowest_layer().remote_endpoint().port());
         m_connectionState.store(ConnectionState::CONNECTED);
+        NotifyEvent();
 
     } catch (std::system_error& error) {
         if (port == 0) {
@@ -183,13 +217,18 @@ asio::awaitable<void> TransferChannel::CoSeek(AwaitableFlag& flag, uint16_t& por
 
 asio::awaitable<void> TransferChannel::CoReceiveDirectory(std::filesystem::path path) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
     if (!socket || m_connectionState.load() != ConnectionState::CONNECTED || m_receive.load()) {
         throw std::runtime_error("Transfer channel is unavailable for receiving");
     }
 
+    EnsureInBuffer();
     m_receive.store(true);
-    struct ResetFlag { std::atomic<bool>& flag; ~ResetFlag() { flag.store(false); } } reset{m_receive};
+    struct ResetFlag {
+        const TransferChannel* ch;
+        std::atomic<bool>& flag;
+        ~ResetFlag() { flag.store(false); ch->NotifyEvent(); }
+    } reset{this, m_receive};
     m_progress.store(0);
     m_currentFileSize.store(0);
     m_currentFileProgress.store(0);
@@ -204,7 +243,7 @@ asio::awaitable<void> TransferChannel::CoReceiveDirectory(std::filesystem::path 
         }
 
         FileHeader fileHeader{};
-        std::vector<uint8_t> buffer(1024);
+        std::vector<uint8_t> buffer(4096);
         std::vector<uint8_t> headerBuffer(sizeof(size_t));
 
         do {
@@ -214,9 +253,12 @@ asio::awaitable<void> TransferChannel::CoReceiveDirectory(std::filesystem::path 
             size_t offset = 0;
             DeserializeObject(fileHeaderSize, headerBuffer, offset);
 
-            if (fileHeaderSize > buffer.size()) {
-                Debug::LogError("The header size ({}) is exceeding the buffer size ({})", fileHeaderSize, buffer.size());
+            if (fileHeaderSize > 65536) {
+                Debug::LogError("The header size ({}) is exceeding the max limit", fileHeaderSize);
                 throw std::runtime_error("Invalid directory transfer header");
+            }
+            if (fileHeaderSize > buffer.size()) {
+                buffer.resize(fileHeaderSize);
             }
 
             asio::mutable_buffer mutableBuffer(buffer.data(), fileHeaderSize);
@@ -257,25 +299,47 @@ asio::awaitable<void> TransferChannel::CoReceiveDirectory(std::filesystem::path 
 
 asio::awaitable<void> TransferChannel::CoSendDirectory(const std::filesystem::path path) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
 
     if (!socket || m_connectionState.load() != ConnectionState::CONNECTED || m_send.load()) {
         throw std::runtime_error("Transfer channel is unavailable for sending");
     }
 
+    EnsureOutBuffer();
     m_send.store(true);
-    struct ResetFlag { std::atomic<bool>& flag; ~ResetFlag() { flag.store(false); } } reset{m_send};
+    struct ResetFlag {
+        const TransferChannel* ch;
+        std::atomic<bool>& flag;
+        ~ResetFlag() { flag.store(false); ch->NotifyEvent(); }
+    } reset{this, m_send};
     m_progress.store(0);
     m_currentFileSize.store(0);
     m_currentFileProgress.store(0);
 
     try {
-        std::vector<std::filesystem::path> fileList;
-        for (auto& entry : std::filesystem::recursive_directory_iterator(path)) {
-            if (entry.is_regular_file()) {
-                fileList.push_back(entry.path());
+        struct DirFileItem {
+            std::filesystem::path fullPath;
+            size_t fileSize;
+        };
+        std::vector<DirFileItem> fileList;
+        std::error_code iterEc;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                 path, std::filesystem::directory_options::skip_permission_denied, iterEc)) {
+            if (iterEc) {
+                iterEc.clear();
+                continue;
+            }
+            std::error_code statEc;
+            if (entry.is_regular_file(statEc) && !statEc) {
+                const uintmax_t sz = entry.file_size(statEc);
+                if (!statEc) {
+                    fileList.push_back({entry.path(), static_cast<size_t>(sz)});
+                }
             }
         }
+
+        std::vector<uint8_t> headerBuf;
+        headerBuf.reserve(512);
 
         if (fileList.empty()) {
             FileHeader fileHeader{};
@@ -283,37 +347,38 @@ asio::awaitable<void> TransferChannel::CoSendDirectory(const std::filesystem::pa
             fileHeader.fileSize = 0;
             fileHeader.last = true;
 
-            std::vector<uint8_t> buffer(fileHeader.GetSerializedSize() + sizeof(size_t));
+            headerBuf.resize(fileHeader.GetSerializedSize() + sizeof(size_t));
             size_t offset = 0;
-            SerializeObject(fileHeader.GetSerializedSize(), buffer, offset);
-            fileHeader.Serialize(buffer, offset);
+            SerializeObject(fileHeader.GetSerializedSize(), headerBuf, offset);
+            fileHeader.Serialize(headerBuf, offset);
 
-            co_await asio::async_write(*socket, asio::buffer(buffer), asio::use_awaitable);
+            co_await asio::async_write(*socket, asio::buffer(headerBuf), asio::use_awaitable);
         }
 
         for (size_t i = 0; i < fileList.size(); ++i) {
-            const auto& currentFilePath = fileList[i];
+            const auto& item = fileList[i];
             const bool isLast = (i == fileList.size() - 1);
 
             FileHeader fileHeader{};
-            fileHeader.fileSize = std::filesystem::file_size(currentFilePath);
-            fileHeader.relativePath = std::filesystem::relative(currentFilePath, path).generic_string();
+            fileHeader.fileSize = item.fileSize;
+            fileHeader.relativePath = item.fullPath.lexically_relative(path).generic_string();
             fileHeader.last = isLast;
 
-            std::vector<uint8_t> buffer(fileHeader.GetSerializedSize() + sizeof(size_t));
+            const size_t serializedSize = fileHeader.GetSerializedSize();
+            headerBuf.resize(serializedSize + sizeof(size_t));
             size_t offset = 0;
-            SerializeObject(fileHeader.GetSerializedSize(), buffer, offset);
-            fileHeader.Serialize(buffer, offset);
+            SerializeObject(serializedSize, headerBuf, offset);
+            fileHeader.Serialize(headerBuf, offset);
 
-            co_await asio::async_write(*socket, asio::buffer(buffer), asio::use_awaitable);
-            const bool sent = co_await Send(currentFilePath);
+            co_await asio::async_write(*socket, asio::buffer(headerBuf), asio::use_awaitable);
+            const bool sent = co_await Send(item.fullPath, item.fileSize, true);
             if (!sent) {
                 throw std::runtime_error("Failed to send directory file");
             }
         }
 
     } catch (const std::exception& e) {
-        Debug::LogError("Directory transfer failed");
+        Debug::LogError("Directory transfer failed: {}", e.what());
         asio::co_spawn(ThreadPool::GetContext(), [self]() -> asio::awaitable<void> { co_await self->Disconnect(); }, asio::detached);
         throw;
     }
@@ -322,13 +387,18 @@ asio::awaitable<void> TransferChannel::CoSendDirectory(const std::filesystem::pa
 
 asio::awaitable<void> TransferChannel::CoReceiveFile(std::filesystem::path path) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
     if (!socket || m_connectionState.load() != ConnectionState::CONNECTED || m_receive.load()) {
         throw std::runtime_error("Transfer channel is unavailable for receiving");
     }
 
+    EnsureInBuffer();
     m_receive.store(true);
-    struct ResetFlag { std::atomic<bool>& flag; ~ResetFlag() { flag.store(false); } } reset{m_receive};
+    struct ResetFlag {
+        const TransferChannel* ch;
+        std::atomic<bool>& flag;
+        ~ResetFlag() { flag.store(false); ch->NotifyEvent(); }
+    } reset{this, m_receive};
     m_progress.store(0);
     m_currentFileSize.store(0);
     m_currentFileProgress.store(0);
@@ -351,21 +421,27 @@ asio::awaitable<void> TransferChannel::CoReceiveFile(std::filesystem::path path)
 
 asio::awaitable<void> TransferChannel::CoSendFile(std::filesystem::path path) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
 
     if (!socket || m_connectionState.load() != ConnectionState::CONNECTED || m_send.load()) {
         throw std::runtime_error("Transfer channel is unavailable for sending");
     }
 
+    EnsureOutBuffer();
     m_send.store(true);
-    struct ResetFlag { std::atomic<bool>& flag; ~ResetFlag() { flag.store(false); } } reset{m_send};
+    struct ResetFlag {
+        const TransferChannel* ch;
+        std::atomic<bool>& flag;
+        ~ResetFlag() { flag.store(false); ch->NotifyEvent(); }
+    } reset{this, m_send};
     m_progress.store(0);
     m_currentFileSize.store(0);
     m_currentFileProgress.store(0);
 
+    const size_t fileSize = static_cast<size_t>(std::filesystem::file_size(path));
     const FileHeader fileHeader{
         "",
-        std::filesystem::file_size(path),
+        fileSize,
         true
     };
 
@@ -376,7 +452,7 @@ asio::awaitable<void> TransferChannel::CoSendFile(std::filesystem::path path) {
     const asio::const_buffer constBuffer(buffer.data(), buffer.size());
 
     co_await asio::async_write(*socket, constBuffer, asio::use_awaitable);
-    const bool sent = co_await Send(path);
+    const bool sent = co_await Send(path, fileSize, true);
     if (!sent) {
         throw std::runtime_error("Failed to send file");
     }
@@ -394,29 +470,60 @@ asio::awaitable<void> TransferChannel::CoSendDirectoryEntries(std::vector<FileEn
         co_return;
     }
 
+    EnsureOutBuffer();
     m_send.store(true);
+    struct ResetFlag {
+        const TransferChannel* ch;
+        std::atomic<bool>& flag;
+        ~ResetFlag() { flag.store(false); ch->NotifyEvent(); }
+    } reset{this, m_send};
     m_progress.store(0);
+
     const size_t totalCount = entries.size();
+    std::string sharedParentPath;
+    if (!entries.empty() && entries.front().GetPath().has_value()) {
+        sharedParentPath = entries.front().GetPath().value();
+    }
+
     size_t sentCount = 0;
     size_t chunkCount = 0;
     constexpr size_t frameHeaderSize = sizeof(size_t) * 2;
     Debug::Log("TransferChannel: SendDirectoryEntries started. Entries: {}", totalCount);
 
-    size_t offset = 0;
-
+    // Send stream header: [totalCount][sharedParentPath]
     {
+        const size_t streamHeaderBytes = sizeof(size_t) + GetObjectSerializedSize(sharedParentPath);
+        if (streamHeaderBytes > m_bufferOut.size()) {
+            m_bufferOut.resize(streamHeaderBytes);
+        }
+        size_t offset = 0;
         SerializeObject(totalCount, m_bufferOut, offset);
-        if (!co_await SendBuffer(sizeof(size_t))) {
-            m_send.store(false);
+        SerializeObject(sharedParentPath, m_bufferOut, offset);
+        if (!co_await SendBuffer(offset)) {
             co_return;
         }
     }
 
-    offset = frameHeaderSize;
+    size_t offset = frameHeaderSize;
     size_t count = 0;
     for (const auto& entry : entries) {
-        const size_t entrySize = entry.GetSerializedSize();
-        if (offset + entrySize > m_bufferOut.size()) {
+        const size_t entrySize = entry.GetSerializedSizeWithSharedPath(sharedParentPath);
+        if (frameHeaderSize + entrySize > m_bufferOut.size()) {
+            // Flush current chunk first if non-empty, then grow buffer for oversized entry
+            if (count > 0) {
+                size_t zeroOffset = 0;
+                SerializeObject(offset - frameHeaderSize, m_bufferOut, zeroOffset);
+                SerializeObject(count, m_bufferOut, zeroOffset);
+                if (!co_await SendBuffer(offset)) {
+                    co_return;
+                }
+                sentCount += count;
+                chunkCount++;
+                offset = frameHeaderSize;
+                count = 0;
+            }
+            m_bufferOut.resize(frameHeaderSize + entrySize);
+        } else if (offset + entrySize > m_bufferOut.size()) {
             {
                 size_t zeroOffset = 0;
                 SerializeObject(offset - frameHeaderSize, m_bufferOut, zeroOffset);
@@ -424,24 +531,16 @@ asio::awaitable<void> TransferChannel::CoSendDirectoryEntries(std::vector<FileEn
             }
 
             if (!co_await SendBuffer(offset)) {
-                m_send.store(false);
                 co_return;
             }
             sentCount += count;
             chunkCount++;
-            Debug::Log(
-                "TransferChannel: SendDirectoryEntries chunk sent. Chunk: {}, EntriesInChunk: {}, EntriesSent: {}/{}",
-                chunkCount,
-                count,
-                sentCount,
-                totalCount
-            );
             offset = frameHeaderSize;
             count = 0;
         }
 
         count++;
-        entry.Serialize(m_bufferOut, offset);
+        entry.SerializeWithSharedPath(m_bufferOut, offset, sharedParentPath);
     }
 
     {
@@ -451,7 +550,6 @@ asio::awaitable<void> TransferChannel::CoSendDirectoryEntries(std::vector<FileEn
     }
 
     if (!co_await SendBuffer(offset)) {
-        m_send.store(false);
         co_return;
     }
     sentCount += count;
@@ -462,12 +560,11 @@ asio::awaitable<void> TransferChannel::CoSendDirectoryEntries(std::vector<FileEn
         sentCount,
         totalCount
     );
-    m_send.store(false);
 }
 
 asio::awaitable<void> TransferChannel::CoReceiveDirectoryEntries(std::vector<FileEntry>& entries) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
     if (!socket || m_connectionState.load() != ConnectionState::CONNECTED || m_receive.load()) {
         Debug::LogWarning(
             "TransferChannel: ReceiveDirectoryEntries skipped. State: {}, ReceiveInUse: {}",
@@ -477,22 +574,38 @@ asio::awaitable<void> TransferChannel::CoReceiveDirectoryEntries(std::vector<Fil
         throw std::runtime_error("Directory channel is unavailable");
     }
 
+    EnsureInBuffer();
     m_receive.store(true);
-    struct ResetFlag { std::atomic<bool>& flag; ~ResetFlag() { flag.store(false); } } reset{m_receive};
+    struct ResetFlag {
+        const TransferChannel* ch;
+        std::atomic<bool>& flag;
+        ~ResetFlag() { flag.store(false); ch->NotifyEvent(); }
+    } reset{this, m_receive};
     m_progress.store(0);
     constexpr size_t frameHeaderSize = sizeof(size_t) * 2;
 
     size_t totalCount = 0;
+    uint32_t sharedPathLen = 0;
+    std::string sharedParentPath;
     size_t offset = 0;
 
     {
-        const asio::mutable_buffer buffer(m_bufferIn.data(), sizeof(size_t));
-        co_await asio::async_read(*socket, buffer, asio::use_awaitable);
+        // Read [totalCount (size_t)][sharedParentPath length (uint32_t)]
+        const asio::mutable_buffer headerBuf(m_bufferIn.data(), sizeof(size_t) + sizeof(uint32_t));
+        co_await asio::async_read(*socket, headerBuf, asio::use_awaitable);
         DeserializeObject(totalCount, m_bufferIn, offset);
+        DeserializeObject(sharedPathLen, m_bufferIn, offset);
+        if (sharedPathLen > 65536) {
+            throw std::runtime_error("Directory shared path header exceeds limit");
+        }
+        if (sharedPathLen > 0) {
+            sharedParentPath.resize(sharedPathLen);
+            co_await asio::async_read(*socket, asio::mutable_buffer(sharedParentPath.data(), sharedPathLen), asio::use_awaitable);
+        }
     }
     Debug::Log("TransferChannel: ReceiveDirectoryEntries started. Expected entries: {}", totalCount);
 
-    entries.reserve(totalCount);
+    entries.reserve(entries.size() + totalCount);
     const size_t expectedTotalCount = totalCount;
     size_t receivedCount = 0;
     size_t chunkCount = 0;
@@ -507,14 +620,12 @@ asio::awaitable<void> TransferChannel::CoReceiveDirectoryEntries(std::vector<Fil
         DeserializeObject(payloadSize, m_bufferIn, offset);
         DeserializeObject(count, m_bufferIn, offset);
 
+        if (payloadSize > 16 * 1024 * 1024) {
+            Debug::LogError("TransferChannel: ReceiveDirectoryEntries payload exceeds safety limit: {}", payloadSize);
+            throw std::runtime_error("Directory entries chunk exceeds safety limit");
+        }
         if (payloadSize > m_bufferIn.size() - frameHeaderSize) {
-            Debug::LogError(
-                "TransferChannel: ReceiveDirectoryEntries payload exceeds buffer. Payload: {}, Capacity: {}",
-                payloadSize,
-                m_bufferIn.size() - frameHeaderSize
-            );
-            m_receive.store(false);
-            co_return;
+            m_bufferIn.resize(frameHeaderSize + payloadSize);
         }
 
         if (payloadSize > 0) {
@@ -524,19 +635,11 @@ asio::awaitable<void> TransferChannel::CoReceiveDirectoryEntries(std::vector<Fil
 
         offset = frameHeaderSize;
         for (size_t i = 0; i < count; i++) {
-            entries.push_back({});
-            FileEntry& entry = entries.back();
-            entry.Deserialize(m_bufferIn, offset);
+            entries.emplace_back();
+            entries.back().DeserializeWithSharedPath(m_bufferIn, offset, sharedParentPath);
         }
         receivedCount += count;
         chunkCount++;
-        Debug::Log(
-            "TransferChannel: ReceiveDirectoryEntries chunk received. Chunk: {}, EntriesInChunk: {}, EntriesReceived: {}/{}",
-            chunkCount,
-            count,
-            receivedCount,
-            expectedTotalCount
-        );
 
         totalCount -= count;
         if (totalCount == 0) {
@@ -550,13 +653,13 @@ asio::awaitable<void> TransferChannel::CoReceiveDirectoryEntries(std::vector<Fil
         receivedCount,
         expectedTotalCount
     );
-    m_receive.store(false);
 }
 
 asio::awaitable<bool> TransferChannel::Receive(const std::filesystem::path destination, size_t length) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
     if (!socket) co_return false;
+    EnsureInBuffer();
     m_currentFileProgress.store(0);
     m_currentFileSize.store(length);
 
@@ -577,7 +680,7 @@ asio::awaitable<bool> TransferChannel::Receive(const std::filesystem::path desti
             asio::mutable_buffer buffer(m_bufferIn.data(), bufferSize);
             co_await asio::async_read(*socket, buffer, asio::use_awaitable);
 
-            fileStream.write(reinterpret_cast<const char*>(m_bufferIn.data()), bufferSize);
+            fileStream.write(reinterpret_cast<const char*>(m_bufferIn.data()), static_cast<std::streamsize>(bufferSize));
             if (!fileStream.good()) {
                 Debug::LogError("Failed while writing destination file '{}'", destination.string());
                 co_await Disconnect();
@@ -600,7 +703,7 @@ asio::awaitable<bool> TransferChannel::Receive(const std::filesystem::path desti
 
 asio::awaitable<bool> TransferChannel::SendBuffer(const size_t size) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
     if (!socket) co_return false;
 
     try {
@@ -616,10 +719,11 @@ asio::awaitable<bool> TransferChannel::SendBuffer(const size_t size) {
     co_return true;
 }
 
-asio::awaitable<bool> TransferChannel::Send(const std::filesystem::path file) {
+asio::awaitable<bool> TransferChannel::Send(const std::filesystem::path file, const size_t knownFileSize, const bool hasKnownFileSize) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
     if (!socket) co_return false;
+    EnsureOutBuffer();
 
     try {
         std::ifstream fileStream(file, std::ios::binary);
@@ -628,7 +732,7 @@ asio::awaitable<bool> TransferChannel::Send(const std::filesystem::path file) {
             co_return false;
         }
 
-        const size_t length = std::filesystem::file_size(file);
+        const size_t length = hasKnownFileSize ? knownFileSize : static_cast<size_t>(std::filesystem::file_size(file));
         size_t offset = 0;
         m_currentFileProgress.store(0);
         m_currentFileSize.store(length);
@@ -637,7 +741,7 @@ asio::awaitable<bool> TransferChannel::Send(const std::filesystem::path file) {
             const size_t bufferSize = std::min(m_bufferOut.size(), length - offset);
             offset += bufferSize;
 
-            fileStream.read(reinterpret_cast<char*>(m_bufferOut.data()), bufferSize);
+            fileStream.read(reinterpret_cast<char*>(m_bufferOut.data()), static_cast<std::streamsize>(bufferSize));
             if (fileStream.gcount() != static_cast<std::streamsize>(bufferSize)) {
                 Debug::LogError("Failed while reading source file '{}'", file.string());
                 co_await Disconnect();
@@ -670,17 +774,24 @@ asio::awaitable<void> TransferChannel::CoDisconnect() {
     m_connectionState.store(ConnectionState::DISCONNECTING);
     co_await CleanupConnection();
     m_connectionState.store(ConnectionState::DISCONNECTED);
+    NotifyEvent();
 }
 
 asio::awaitable<void> TransferChannel::CleanupConnection() {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<TCPAcceptor> acceptor = std::atomic_exchange(&m_acceptor, std::shared_ptr<TCPAcceptor>{});
+    std::shared_ptr<TCPAcceptor> acceptor = std::move(m_acceptor);
     if (acceptor) {
         std::error_code errorCode;
         acceptor->close(errorCode);
     }
-    const std::shared_ptr<SSLSocket> socket = std::atomic_exchange(&m_socket, std::shared_ptr<SSLSocket>{});
+    std::shared_ptr<SSLSocket> socket = std::move(m_socket);
     co_await CleanupSSLSocket(socket.get());
+
+    // Release 512KB of transfer buffers when idle/disconnected
+    m_bufferIn.clear();
+    m_bufferIn.shrink_to_fit();
+    m_bufferOut.clear();
+    m_bufferOut.shrink_to_fit();
 }
 
 void TransferChannel::FileHeader::Serialize(std::vector<uint8_t>& buffer, size_t& offset) const {
@@ -701,11 +812,16 @@ size_t TransferChannel::FileHeader::GetSerializedSize() const {
 
 asio::awaitable<void> TransferChannel::CoReceiveFileData(const size_t expectedSize, FileSink sink) {
     const std::shared_ptr<TransferChannel> self = shared_from_this();
-    const std::shared_ptr<SSLSocket> socket = std::atomic_load(&m_socket);
+    const std::shared_ptr<SSLSocket> socket = m_socket;
     if (!socket || m_connectionState.load() != ConnectionState::CONNECTED || m_receive.exchange(true)) {
         throw std::runtime_error("Transfer channel is unavailable for streaming");
     }
-    struct ResetFlag { std::atomic<bool>& flag; ~ResetFlag() { flag.store(false); } } reset{m_receive};
+    EnsureInBuffer();
+    struct ResetFlag {
+        const TransferChannel* ch;
+        std::atomic<bool>& flag;
+        ~ResetFlag() { flag.store(false); ch->NotifyEvent(); }
+    } reset{this, m_receive};
     m_progress.store(0);
     m_currentFileProgress.store(0);
     m_currentFileSize.store(expectedSize);

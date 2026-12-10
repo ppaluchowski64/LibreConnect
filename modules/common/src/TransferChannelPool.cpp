@@ -5,11 +5,10 @@
 #include <ConnectionManager.h>
 
 namespace {
-constexpr size_t BORROW_WAIT_POLL_MS = 10;
-constexpr size_t CHANNEL_CONNECT_POLL_MS = 10;
 constexpr size_t CONNECT_REQUEST_RETRY_MS = 1000;
 constexpr auto CHANNELS_CONNECT_TIMEOUT = std::chrono::seconds(15);
 constexpr auto CONNECT_REQUEST_TIMEOUT = std::chrono::seconds(15);
+constexpr auto BORROW_SAFETY_WAKEUP = std::chrono::milliseconds(500);
 }
 
 TransferChannelPool* TransferChannelPool::s_instance{};
@@ -225,15 +224,24 @@ void TransferChannelPool::Reset() {
         s_instance->m_channels.clear();
         s_instance->m_channels.reserve(s_instance->m_count);
         for (size_t i = 0; i < s_instance->m_count; ++i) {
-            s_instance->m_channels.emplace_back(std::make_shared<TransferChannel>());
+            auto ch = std::make_shared<TransferChannel>();
+            ch->SetEventCallback([]() {
+                if (s_instance) {
+                    s_instance->NotifyWaiters();
+                }
+            });
+            s_instance->m_channels.emplace_back(std::move(ch));
         }
     }
 
     for (const auto& channel : channelsToDisconnect) {
+        channel->SetEventCallback({});
         asio::co_spawn(ThreadPool::GetContext(), [channel]() -> asio::awaitable<void> {
             co_await channel->Disconnect();
         }, asio::detached);
     }
+
+    s_instance->NotifyWaiters();
 }
 
 void TransferChannelPool::Clear() {
@@ -248,25 +256,35 @@ void TransferChannelPool::Clear() {
     }
 
     for (const auto& channel : channelsToDisconnect) {
+        channel->SetEventCallback({});
         asio::co_spawn(ThreadPool::GetContext(), [channel]() -> asio::awaitable<void> {
             co_await channel->Disconnect();
         }, asio::detached);
     }
+
+    NotifyWaiters();
 }
 
 void TransferChannelPool::ClearReservations() const {
-    std::lock_guard<std::mutex> lock(m_incomingPostReservationMutex);
-    if (!m_reservedIncomingPostChannels.empty()) {
-        Debug::Log("TransferChannelPool: Clearing {} reservations", m_reservedIncomingPostChannels.size());
+    {
+        std::lock_guard<std::mutex> lock(m_incomingPostReservationMutex);
+        if (!m_reservedIncomingPostChannels.empty()) {
+            Debug::Log("TransferChannelPool: Clearing {} reservations", m_reservedIncomingPostChannels.size());
+        }
+        m_reservedIncomingPostChannels.clear();
     }
-    m_reservedIncomingPostChannels.clear();
+    NotifyWaiters();
 }
 
 void TransferChannelPool::InitializeChannels() {
     std::lock_guard<std::mutex> lock(m_channelsMutex);
     m_channels.reserve(m_count);
     for (size_t i = 0; i < m_count; ++i) {
-        m_channels.emplace_back(std::make_shared<TransferChannel>());
+        auto ch = std::make_shared<TransferChannel>();
+        ch->SetEventCallback([this]() {
+            NotifyWaiters();
+        });
+        m_channels.emplace_back(std::move(ch));
     }
 }
 
@@ -299,8 +317,6 @@ asio::awaitable<BorrowedTransferChannel> TransferChannelPool::BorrowTransferChan
         "TransferChannelPool: Borrow requested. reserveIncomingPost={}",
         reserveIncomingPost
     );
-    const auto executor = co_await asio::this_coro::executor;
-    asio::steady_timer timer(executor);
 
     while (true) {
         if (ConnectionManager::GetConnectionState() != ConnectionState::CONNECTED ||
@@ -314,18 +330,24 @@ asio::awaitable<BorrowedTransferChannel> TransferChannelPool::BorrowTransferChan
             count = s_instance->m_channels.size();
         }
 
+        bool anyConnectedChannel = false;
         for (size_t i = 0; i < count; ++i) {
+            const auto opt = Get(i);
+            if (!opt.has_value() || !opt.value()) {
+                continue;
+            }
+            const std::shared_ptr<TransferChannel> channel = opt.value();
+            if (channel->GetConnectionState() == ConnectionState::CONNECTED) {
+                anyConnectedChannel = true;
+            } else {
+                continue;
+            }
+
             if (s_instance->IsReserved(i)) {
                 continue;
             }
 
-            const auto opt = Get(i);
-            if (!opt.has_value()) {
-                continue;
-            }
-            const std::shared_ptr<TransferChannel> channel = opt.value();
-
-            if (channel->GetConnectionState() != ConnectionState::CONNECTED || channel->IsUsed(false) || channel->IsUsed(true)) {
+            if (channel->IsUsed(false) || channel->IsUsed(true)) {
                 continue;
             }
 
@@ -344,8 +366,12 @@ asio::awaitable<BorrowedTransferChannel> TransferChannelPool::BorrowTransferChan
             }
         }
 
-        timer.expires_after(std::chrono::milliseconds(BORROW_WAIT_POLL_MS));
-        co_await timer.async_wait();
+        if (!anyConnectedChannel) {
+            s_connectionState.store(ConnectionState::DISCONNECTED);
+            throw std::runtime_error("All transfer channels disconnected");
+        }
+
+        co_await s_instance->WaitForSignal(BORROW_SAFETY_WAKEUP);
     }
 }
 
@@ -355,8 +381,6 @@ asio::awaitable<bool> TransferChannelPool::WaitForAllChannelsConnected() {
         co_return false;
     }
 
-    IOContext& context = ThreadPool::GetContext();
-    asio::steady_timer timer(context);
     const auto deadline = std::chrono::steady_clock::now() + CHANNELS_CONNECT_TIMEOUT;
 
     while (true) {
@@ -364,6 +388,7 @@ asio::awaitable<bool> TransferChannelPool::WaitForAllChannelsConnected() {
             Debug::LogWarning("TransferChannelPool: Channel wait aborted because primary connection is no longer connected");
             s_connectionState.store(ConnectionState::DISCONNECTED);
             s_instance->m_waitingForConnections.store(false);
+            s_instance->NotifyWaiters();
             co_return false;
         }
 
@@ -374,6 +399,7 @@ asio::awaitable<bool> TransferChannelPool::WaitForAllChannelsConnected() {
                 Debug::LogError("TransferChannelPool: Channel {} unavailable while waiting for connections", i);
                 s_connectionState.store(ConnectionState::DISCONNECTED);
                 s_instance->m_waitingForConnections.store(false);
+                s_instance->NotifyWaiters();
                 co_return false;
             }
 
@@ -386,20 +412,55 @@ asio::awaitable<bool> TransferChannelPool::WaitForAllChannelsConnected() {
         if (allConnected) {
             s_connectionState.store(ConnectionState::CONNECTED);
             s_instance->m_waitingForConnections.store(false);
+            s_instance->NotifyWaiters();
             Debug::Log("TransferChannelPool: All {} channels connected", s_instance->m_count);
             co_return true;
         }
 
-        if (std::chrono::steady_clock::now() >= deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
             Debug::LogError("TransferChannelPool: Timed out waiting for all transfer channels to connect");
             s_connectionState.store(ConnectionState::DISCONNECTED);
             s_instance->m_waitingForConnections.store(false);
+            s_instance->NotifyWaiters();
             co_return false;
         }
 
-        timer.expires_after(std::chrono::milliseconds(CHANNEL_CONNECT_POLL_MS));
-        co_await timer.async_wait();
+        const auto remaining = std::min<std::chrono::steady_clock::duration>(deadline - now, BORROW_SAFETY_WAKEUP);
+        co_await s_instance->WaitForSignal(remaining);
     }
+}
+
+void TransferChannelPool::NotifyWaiters() const {
+    std::vector<std::shared_ptr<asio::steady_timer>> toWake;
+    {
+        std::lock_guard<std::mutex> lock(m_waitersMutex);
+        toWake.reserve(m_waiters.size());
+        for (const auto& weakTimer : m_waiters) {
+            if (auto timer = weakTimer.lock()) {
+                toWake.push_back(std::move(timer));
+            }
+        }
+        m_waiters.clear();
+    }
+
+    for (const auto& timer : toWake) {
+        asio::post(timer->get_executor(), [timer]() {
+            timer->cancel();
+        });
+    }
+}
+
+asio::awaitable<void> TransferChannelPool::WaitForSignal(const std::chrono::steady_clock::duration maxWait) const {
+    const auto executor = co_await asio::this_coro::executor;
+    auto timer = std::make_shared<asio::steady_timer>(executor);
+    timer->expires_after(maxWait);
+    {
+        std::lock_guard<std::mutex> lock(m_waitersMutex);
+        m_waiters.push_back(timer);
+    }
+    asio::error_code ec;
+    co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
 }
 
 ConnectionState TransferChannelPool::GetConnectionState() {
@@ -421,9 +482,12 @@ std::shared_ptr<void> TransferChannelPool::TryReserve(const size_t index) const 
     Debug::Log("TransferChannelPool: Reserved channel {}", index);
     const std::shared_ptr<bool> reservationGuard(new bool(true), [this, index](bool* token) {
         delete token;
-        std::lock_guard<std::mutex> lock(m_incomingPostReservationMutex);
-        m_reservedIncomingPostChannels.erase(index);
+        {
+            std::lock_guard<std::mutex> lock(m_incomingPostReservationMutex);
+            m_reservedIncomingPostChannels.erase(index);
+        }
         Debug::Log("TransferChannelPool: Released reservation for channel {}", index);
+        NotifyWaiters();
     });
     return reservationGuard;
 }

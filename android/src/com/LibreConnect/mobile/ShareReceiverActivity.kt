@@ -64,6 +64,14 @@ class ShareReceiverActivity : Activity() {
             mkdirs()
         }
 
+        // Prune stale cached share copies older than 24 hours so low-storage phones never fill up
+        val staleCutoffMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        targetDir.listFiles()?.forEach { existing ->
+            if (existing.isFile && existing.lastModified() < staleCutoffMs) {
+                existing.delete()
+            }
+        }
+
         return uris.mapNotNull { uri ->
             try {
                 copyUriToFile(uri, targetDir)

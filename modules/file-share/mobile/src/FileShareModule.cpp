@@ -19,18 +19,106 @@
 
 #include "FileIconDensity.h"
 
-constexpr size_t TRANSFER_CHANNELS_COUNT = 10;
-constexpr size_t PROGRESS_EVENT_DELAY_MS = 100;
-constexpr size_t DIRECTORY_REQUEST_WAIT_POLL_MS = 5;
+constexpr size_t PROGRESS_EVENT_DELAY_MS = 200;
+constexpr auto NOTIFICATION_PROGRESS_MIN_INTERVAL = std::chrono::milliseconds(500);
 
 namespace
 {
 #ifdef ANDROID_DEVICE
-jclass FindAndroidClass(JNIEnv* env, const char* className)
-{
-    return AndroidContextProvider::FindClass(env, className);
+struct FileShareJniCache {
+    std::mutex mutex;
+    jclass notificationBridgeClass{nullptr};
+    jmethodID postProgressMethod{nullptr};
+    jmethodID postNotificationMethod{nullptr};
+    jclass fileSystemUtilsClass{nullptr};
+    jmethodID getFileIconMethod{nullptr};
+};
+
+FileShareJniCache& GetJniCache() {
+    static FileShareJniCache cache;
+    return cache;
+}
+
+bool EnsureNotificationBridgeJni(JNIEnv* env, jclass& outClass, jmethodID& outProgress, jmethodID& outResult) {
+    auto& cache = GetJniCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (!cache.notificationBridgeClass) {
+        jclass local = AndroidContextProvider::FindClass(env, "com/LibreConnect/mobile/NotificationBridge");
+        if (!local) return false;
+        cache.notificationBridgeClass = static_cast<jclass>(env->NewGlobalRef(local));
+        env->DeleteLocalRef(local);
+        if (!cache.notificationBridgeClass) return false;
+        cache.postProgressMethod = env->GetStaticMethodID(
+            cache.notificationBridgeClass,
+            "postTransferProgressNotification",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JJ)V"
+        );
+        cache.postNotificationMethod = env->GetStaticMethodID(
+            cache.notificationBridgeClass,
+            "postTransferNotification",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V"
+        );
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+    outClass = cache.notificationBridgeClass;
+    outProgress = cache.postProgressMethod;
+    outResult = cache.postNotificationMethod;
+    return outClass != nullptr;
+}
+
+bool EnsureFileSystemUtilsJni(JNIEnv* env, jclass& outClass, jmethodID& outGetIcon) {
+    auto& cache = GetJniCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (!cache.fileSystemUtilsClass) {
+        jclass local = AndroidContextProvider::FindClass(env, "com/LibreConnect/mobile/FileSystemUtils");
+        if (!local) return false;
+        cache.fileSystemUtilsClass = static_cast<jclass>(env->NewGlobalRef(local));
+        env->DeleteLocalRef(local);
+        if (!cache.fileSystemUtilsClass) return false;
+        cache.getFileIconMethod = env->GetStaticMethodID(
+            cache.fileSystemUtilsClass,
+            "getFileIconAsPngBytes",
+            "(Landroid/content/Context;Ljava/lang/String;I)[B"
+        );
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+    outClass = cache.fileSystemUtilsClass;
+    outGetIcon = cache.getFileIconMethod;
+    return outClass != nullptr && outGetIcon != nullptr;
 }
 #endif
+
+size_t ComputeDirectoryTotalBytes(const std::filesystem::path& dirPath) {
+    size_t total = 0;
+    std::error_code ec;
+    for (const auto& it : std::filesystem::recursive_directory_iterator(
+             dirPath, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        std::error_code statEc;
+        if (it.is_regular_file(statEc) && !statEc) {
+            const uintmax_t sz = it.file_size(statEc);
+            if (!statEc) {
+                total += static_cast<size_t>(sz);
+            }
+        }
+    }
+    return total;
+}
+
+void CleanupTemporarySharedFileIfApplicable(const std::filesystem::path& path) {
+    // ShareReceiverActivity stages incoming share URIs into <cacheDir>/shared-files/<file>
+    if (path.parent_path().filename() == "shared-files") {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+}
 
 QString DisplayNameForEntry(const FileEntry& entry)
 {
@@ -70,33 +158,27 @@ void PostTransferProgressNotification(const FileEntry& entry, const size_t bytes
     bool posted = false;
     const QJniObject context = AndroidContextProvider::GetAndroidContext();
     if (jniEnv && context.isValid()) {
-        jclass bridgeClass = FindAndroidClass(jniEnv, "com/LibreConnect/mobile/NotificationBridge");
-        if (bridgeClass) {
-            jmethodID method = jniEnv->GetStaticMethodID(
+        jclass bridgeClass = nullptr;
+        jmethodID progressMethod = nullptr;
+        jmethodID resultMethod = nullptr;
+        if (EnsureNotificationBridgeJni(jniEnv, bridgeClass, progressMethod, resultMethod) && progressMethod) {
+            jniEnv->CallStaticVoidMethod(
                 bridgeClass,
-                "postTransferProgressNotification",
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JJ)V"
+                progressMethod,
+                context.object<jobject>(),
+                key.object<jstring>(),
+                title.object<jstring>(),
+                content.object<jstring>(),
+                static_cast<jlong>(bytesTransferred),
+                static_cast<jlong>(totalBytes)
             );
-            if (method) {
-                jniEnv->CallStaticVoidMethod(
-                    bridgeClass,
-                    method,
-                    context.object<jobject>(),
-                    key.object<jstring>(),
-                    title.object<jstring>(),
-                    content.object<jstring>(),
-                    static_cast<jlong>(bytesTransferred),
-                    static_cast<jlong>(totalBytes)
-                );
-            }
 
             if (jniEnv->ExceptionCheck()) {
                 jniEnv->ExceptionDescribe();
                 jniEnv->ExceptionClear();
-            } else if (method) {
+            } else {
                 posted = true;
             }
-            jniEnv->DeleteLocalRef(bridgeClass);
         }
 
         if (!posted) {
@@ -128,32 +210,26 @@ void PostTransferNotification(const FileEntry& entry, const bool success)
     bool posted = false;
     const QJniObject context = AndroidContextProvider::GetAndroidContext();
     if (jniEnv && context.isValid()) {
-        jclass bridgeClass = FindAndroidClass(jniEnv, "com/LibreConnect/mobile/NotificationBridge");
-        if (bridgeClass) {
-            jmethodID method = jniEnv->GetStaticMethodID(
+        jclass bridgeClass = nullptr;
+        jmethodID progressMethod = nullptr;
+        jmethodID resultMethod = nullptr;
+        if (EnsureNotificationBridgeJni(jniEnv, bridgeClass, progressMethod, resultMethod) && resultMethod) {
+            jniEnv->CallStaticVoidMethod(
                 bridgeClass,
-                "postTransferNotification",
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V"
+                resultMethod,
+                context.object<jobject>(),
+                key.object<jstring>(),
+                title.object<jstring>(),
+                content.object<jstring>(),
+                static_cast<jboolean>(success)
             );
-            if (method) {
-                jniEnv->CallStaticVoidMethod(
-                    bridgeClass,
-                    method,
-                    context.object<jobject>(),
-                    key.object<jstring>(),
-                    title.object<jstring>(),
-                    content.object<jstring>(),
-                    static_cast<jboolean>(success)
-                );
-            }
 
             if (jniEnv->ExceptionCheck()) {
                 jniEnv->ExceptionDescribe();
                 jniEnv->ExceptionClear();
-            } else if (method) {
+            } else {
                 posted = true;
             }
-            jniEnv->DeleteLocalRef(bridgeClass);
         }
 
         if (!posted) {
@@ -232,14 +308,10 @@ asio::awaitable<void> FileShareModule::PostEntryAwaitable(const std::filesystem:
     size_t totalTransferSize = 0;
 
     if (isDirectory) {
-        for (const auto& it : std::filesystem::recursive_directory_iterator(path)) {
-            if (it.is_regular_file()) {
-                totalTransferSize += it.file_size();
-            }
-        }
-
+        totalTransferSize = ComputeDirectoryTotalBytes(path);
     } else {
-        totalTransferSize += std::filesystem::file_size(path);
+        std::error_code szEc;
+        totalTransferSize = static_cast<size_t>(std::filesystem::file_size(path, szEc));
     }
     Debug::Log("FileShareModule: Post entry prepared. IsDirectory: {}, Size: {}", isDirectory, totalTransferSize);
 
@@ -276,8 +348,11 @@ asio::awaitable<void> FileShareModule::PostEntryAwaitable(const std::filesystem:
 
         asio::steady_timer timer(m_context);
         const std::unique_ptr<QEvent> event = std::make_unique<EntryTransferProgressEvent>(entry, totalTransferSize, 0, TransferOperation::Post);
+        auto lastNotifAt = std::chrono::steady_clock::now();
+        int lastNotifPct = -1;
         if (notifyTransferProgress) {
             PostTransferProgressNotification(entry, 0, totalTransferSize);
+            lastNotifPct = 0;
         }
 
         while (future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
@@ -285,7 +360,15 @@ asio::awaitable<void> FileShareModule::PostEntryAwaitable(const std::filesystem:
             reinterpret_cast<EntryTransferProgressEvent*>(event.get())->SetBytesTransferred(progress);
             ConnectionManager::SendEvent(event);
             if (notifyTransferProgress) {
-                PostTransferProgressNotification(entry, progress, totalTransferSize);
+                const auto now = std::chrono::steady_clock::now();
+                const int pct = (totalTransferSize > 0)
+                    ? static_cast<int>((progress * 100) / totalTransferSize)
+                    : 0;
+                if (now - lastNotifAt >= NOTIFICATION_PROGRESS_MIN_INTERVAL || (pct - lastNotifPct) >= 2) {
+                    PostTransferProgressNotification(entry, progress, totalTransferSize);
+                    lastNotifAt = now;
+                    lastNotifPct = pct;
+                }
             }
 
             timer.expires_after(std::chrono::milliseconds(PROGRESS_EVENT_DELAY_MS));
@@ -297,6 +380,9 @@ asio::awaitable<void> FileShareModule::PostEntryAwaitable(const std::filesystem:
     const bool success = totalTransferSize == transferred;
     Debug::Log("FileShareModule: Post entry transfer finished. Success: {}, Bytes: {}/{}", success, transferred, totalTransferSize);
     SendTransferResult(entry, success, notifyTransferProgress);
+    if (!isDirectory) {
+        CleanupTemporarySharedFileIfApplicable(path);
+    }
 }
 
 std::vector<uint8_t> FileShareModule::GetEntryIcon(const std::string& file, const FileIconDensity density) {
@@ -321,21 +407,10 @@ std::vector<uint8_t> FileShareModule::GetEntryIcon(const std::string& file, cons
         return {};
     }
 
-    jclass utilsClass = FindAndroidClass(jniEnv, "com/LibreConnect/mobile/FileSystemUtils");
-    if (!utilsClass) {
-        Debug::LogWarning("FileShareModule: GetEntryIcon failed: FileSystemUtils class is unavailable");
-        return {};
-    }
-
-    jmethodID method = jniEnv->GetStaticMethodID(
-        utilsClass,
-        "getFileIconAsPngBytes",
-        "(Landroid/content/Context;Ljava/lang/String;I)[B"
-    );
-    if (!method) {
-        jniEnv->ExceptionClear();
-        jniEnv->DeleteLocalRef(utilsClass);
-        Debug::LogWarning("FileShareModule: GetEntryIcon failed: getFileIconAsPngBytes method is unavailable");
+    jclass utilsClass = nullptr;
+    jmethodID method = nullptr;
+    if (!EnsureFileSystemUtilsJni(jniEnv, utilsClass, method)) {
+        Debug::LogWarning("FileShareModule: GetEntryIcon failed: FileSystemUtils JNI cache unavailable");
         return {};
     }
 
@@ -346,7 +421,6 @@ std::vector<uint8_t> FileShareModule::GetEntryIcon(const std::string& file, cons
         filePath.object<jstring>(),
         static_cast<jint>(density)
     ));
-    jniEnv->DeleteLocalRef(utilsClass);
 
     if (jniEnv->ExceptionCheck()) {
         jniEnv->ExceptionDescribe();
@@ -425,10 +499,13 @@ void FileShareModule::EnableResponseCallbacks() {
 
         const std::shared_future<DirectoryResult> scanFuture = GetOrCreateDirectoryScanFuture(pathStr);
 
-        asio::steady_timer timer(m_context);
-        while (scanFuture.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-            timer.expires_after(std::chrono::milliseconds(DIRECTORY_REQUEST_WAIT_POLL_MS));
-            co_await timer.async_wait();
+        if (scanFuture.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            auto scanReadyFlag = std::make_shared<AwaitableFlag>(m_context.get_executor());
+            ThreadPool::Post([scanFuture, scanReadyFlag]() {
+                scanFuture.wait();
+                scanReadyFlag->Signal();
+            });
+            co_await scanReadyFlag->Wait();
         }
 
         DirectoryResult result;
@@ -482,14 +559,17 @@ void FileShareModule::EnableResponseCallbacks() {
         size_t totalSize = 0;
 
         if (isDirectory) {
-            for (const auto& it : std::filesystem::recursive_directory_iterator(path)) {
-                if (it.is_regular_file()) {
-                    totalSize += it.file_size();
-                }
-            }
-
+            auto sizeReadyFlag = std::make_shared<AwaitableFlag>(m_context.get_executor());
+            auto computedSize = std::make_shared<size_t>(0);
+            ThreadPool::Post([path, computedSize, sizeReadyFlag]() {
+                *computedSize = ComputeDirectoryTotalBytes(path);
+                sizeReadyFlag->Signal();
+            });
+            co_await sizeReadyFlag->Wait();
+            totalSize = *computedSize;
         } else {
-            totalSize = std::filesystem::file_size(path);
+            std::error_code szEc;
+            totalSize = static_cast<size_t>(std::filesystem::file_size(path, szEc));
         }
         Debug::Log("FileShareModule: Prepared fetch transfer. RequestID: {}, Path: {}, IsDirectory: {}, Size: {}", requestID, path.string(), isDirectory, totalSize);
 

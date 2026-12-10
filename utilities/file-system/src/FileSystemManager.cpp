@@ -23,6 +23,9 @@
 
 #if defined(__linux__) || defined(__APPLE__) || defined(__ANDROID__)
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include "FileUtils.h"
 #endif
 
 namespace
@@ -343,16 +346,62 @@ DirectoryResult FileSystemManager::GetEntries(const std::filesystem::path& dirPa
         return result;
     }
 
-    result.entries.reserve(2048);
+    const int dfd = dirfd(dir);
+    std::error_code absEc;
+    const std::filesystem::path absDir = std::filesystem::absolute(dirPath, absEc);
+    const std::string parentPath = (absEc ? dirPath : absDir).string();
+
+    result.entries.reserve(256);
 
     struct dirent* entry;
     while ((entry = readdir(dir)) != nullptr) {
-        if (entry->d_name[0] == '.' &&
-           (entry->d_name[1] == '\0' || (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
+        const char* dname = entry->d_name;
+        if (dname[0] == '.' &&
+           (dname[1] == '\0' || (dname[1] == '.' && dname[2] == '\0'))) {
             continue;
-           }
+        }
 
-        result.entries.emplace_back(dirPath / entry->d_name);
+        // Single fstatat() per entry cuts 6+ syscalls/file down to 1 (massive win on Android FUSE)
+        struct stat st{};
+        if (dfd >= 0) {
+            if (fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                continue;
+            }
+            if (S_ISLNK(st.st_mode)) {
+                struct stat targetSt{};
+                if (fstatat(dfd, dname, &targetSt, 0) == 0) {
+                    st = targetSt;
+                }
+            }
+        } else {
+            const std::filesystem::path fullPath = dirPath / dname;
+            if (::stat(fullPath.c_str(), &st) != 0) {
+                continue;
+            }
+        }
+
+        const bool isDir = S_ISDIR(st.st_mode);
+        const bool isReg = S_ISREG(st.st_mode);
+        const std::string_view nameView(dname);
+        const FileType fileType = DetectFileTypeFromName(nameView, isDir);
+        const std::optional<uint64_t> fileSize = isReg
+            ? std::optional<uint64_t>(static_cast<uint64_t>(st.st_size))
+            : std::nullopt;
+        const std::optional<int64_t> modTime = static_cast<int64_t>(st.st_mtime);
+#if defined(__APPLE__)
+        const std::optional<int64_t> birthTime = static_cast<int64_t>(st.st_birthtimespec.tv_sec);
+#else
+        const std::optional<int64_t> birthTime = std::nullopt;
+#endif
+
+        result.entries.emplace_back(
+            std::string(nameView),
+            parentPath,
+            fileSize,
+            fileType,
+            modTime,
+            birthTime
+        );
     }
 
     closedir(dir);

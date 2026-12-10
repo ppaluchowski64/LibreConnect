@@ -33,6 +33,14 @@ class FileEntry {
     public:
         FileEntry() = default;
         explicit FileEntry(const std::filesystem::path& filepath);
+        FileEntry(
+            std::string entryName,
+            std::string parentPath,
+            std::optional<uint64_t> entrySize,
+            FileType entryType,
+            std::optional<int64_t> entryLastModTime,
+            std::optional<int64_t> entryCreationTime
+        );
 
         [[nodiscard]] std::optional<std::string> GetName() const;
         [[nodiscard]] std::optional<std::string> GetPath() const;
@@ -41,9 +49,15 @@ class FileEntry {
         [[nodiscard]] std::optional<int64_t> GetLastModTime() const;
         [[nodiscard]] std::optional<int64_t> GetCreationTime() const;
 
+        void SetPath(std::optional<std::string> newPath);
+
         void Serialize(std::vector<uint8_t>& buffer, size_t& offset) const;
         void Deserialize(const std::vector<uint8_t>& buffer, size_t& offset);
         [[nodiscard]] size_t GetSerializedSize() const;
+
+        void SerializeWithSharedPath(std::vector<uint8_t>& buffer, size_t& offset, const std::string& sharedParentPath) const;
+        void DeserializeWithSharedPath(const std::vector<uint8_t>& buffer, size_t& offset, const std::string& sharedParentPath);
+        [[nodiscard]] size_t GetSerializedSizeWithSharedPath(const std::string& sharedParentPath) const;
 };
 
 #endif // FILE_ENTRY_H
