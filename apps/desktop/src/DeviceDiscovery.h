@@ -33,6 +33,10 @@ public:
                 this, &DeviceDiscovery::onDiscoveryTimeout);
     }
 
+    ~DeviceDiscovery() override {
+        cancelScan();
+    }
+
 
     DeviceModel* model() { return &m_model; }
     bool searching() const { return m_searching; }

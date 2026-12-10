@@ -174,6 +174,16 @@ MobileConnectionController::MobileConnectionController(QObject* parent)
 
     if (auto* guiApp = qobject_cast<QGuiApplication*>(qApp)) {
         QObject::connect(guiApp, &QGuiApplication::applicationStateChanged, this, [this](const Qt::ApplicationState state) {
+#ifdef ANDROID_DEVICE
+            if (state == Qt::ApplicationActive) {
+                if (!m_backendStatePollTimer.isActive()) {
+                    m_backendStatePollTimer.start();
+                }
+                refreshBackendStateSnapshot();
+            } else {
+                m_backendStatePollTimer.stop();
+            }
+#endif
             if (state != Qt::ApplicationActive) {
                 return;
             }

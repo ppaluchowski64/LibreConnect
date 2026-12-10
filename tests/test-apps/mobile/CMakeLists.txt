@@ -8,9 +8,11 @@ BuildQTExecutable(appLibreConnect_test_mobile
         Qt6::Gui
         Qt6::Quick
         Qt6::Qml
-        Qt6::Multimedia
         modules-manager
 )
 
 LinkVirtualCameraLibs(appLibreConnect_test_mobile)
-LinkFFMPEGLibs(appLibreConnect_test_mobile)
+if (NOT ANDROID)
+    target_link_libraries(appLibreConnect_test_mobile PRIVATE Qt6::Multimedia)
+    LinkFFMPEGLibs(appLibreConnect_test_mobile)
+endif()

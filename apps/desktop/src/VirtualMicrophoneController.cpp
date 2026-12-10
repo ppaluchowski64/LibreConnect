@@ -14,8 +14,14 @@ VirtualMicrophoneController::VirtualMicrophoneController(QObject* parent)
 {
     ConnectionManager::AddEventListener(QPointer<QObject>(this));
 
-    m_pollTimer.setInterval(1000);
-    connect(&m_pollTimer, &QTimer::timeout, this, &VirtualMicrophoneController::refreshAudioDevices);
+    m_pollTimer.setInterval(2000);
+    connect(&m_pollTimer, &QTimer::timeout, this, [this]() {
+        if (m_audioDevices.isEmpty()) {
+            refreshAudioDevices();
+        } else {
+            refreshState();
+        }
+    });
     m_pollTimer.start();
 
     refreshAudioDevices();

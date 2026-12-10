@@ -159,7 +159,7 @@ void PermissionStateController::requestPermissionSyncSnapshot()
     }
 
     const int generation = ++m_syncRequestGeneration;
-    constexpr std::array delaysMs{0, 500, 1500, 3000, 6000, 10000, 20000, 40000};
+    constexpr std::array delaysMs{0, 1500};
     for (const int delayMs : delaysMs) {
         QTimer::singleShot(delayMs, this, [this, generation] {
             if (generation != m_syncRequestGeneration || !m_connected) {

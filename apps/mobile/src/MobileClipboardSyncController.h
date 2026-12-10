@@ -33,6 +33,7 @@ protected:
 
 private:
     void refreshState();
+    void syncLocalClipboardIfChanged();
     void setBusy(bool busy);
     void setAutoSyncEnabledState(bool enabled);
     void setStatusMessage(const QString& statusMessage);

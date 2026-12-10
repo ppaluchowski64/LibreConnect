@@ -393,21 +393,11 @@ def run_conan_install_android(build_type: str, output_folder: Path):
             "-s:h", f"arch={arch_type}",
             "-s:h", "compiler=clang",
             "-s:h", f"compiler.version={clang_version}",
-            "-s:h", "compiler.libcxx=c++_static",
+            "-s:h", "compiler.libcxx=c++_shared",
             "-s:h", f"compiler.cppstd=20",
 
             "-o", "boost/*:with_stacktrace_backtrace=False",
-            "-o", "ffmpeg/*:with_mediacodec=True",
-            "-o", "ffmpeg/*:with_jni=True",
-            "-o", "ffmpeg/*:with_libx264=True",
-            "-o", "ffmpeg/*:with_libx265=True",
-            "-o", "ffmpeg/*:shared=False",
-            "-o", "ffmpeg/*:with_asm=False",
-
-            "-o", "ffmpeg/*:fPIC=True",
             "-o", "*:fPIC=True",
-            "-o", "ffmpeg/*:extra_cflags=-fPIC",
-            "-o", "ffmpeg/*:extra_ldflags=-fPIC",
             "-c", "tools.build:cflags=['-fPIC']",
             "-c", "tools.build:cxxflags=['-fPIC']",
 

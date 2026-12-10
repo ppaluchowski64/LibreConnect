@@ -5,6 +5,7 @@
 #include <ConnectionManager.h>
 #include <Events.h>
 #include <NotificationEmitter.h>
+#include <QGuiApplication>
 #include <QPointer>
 #include <QUrl>
 #include <QDateTime>
@@ -18,9 +19,17 @@ NotificationSyncController::NotificationSyncController(QObject* parent)
     m_enableAttemptPending = m_requestedEnabled;
     ConnectionManager::AddEventListener(QPointer<QObject>(this));
 
-    m_pollTimer.setInterval(400);
+    m_pollTimer.setInterval(1000);
     connect(&m_pollTimer, &QTimer::timeout, this, &NotificationSyncController::refreshState);
     m_pollTimer.start();
+
+    if (auto* guiApp = qobject_cast<QGuiApplication*>(qApp)) {
+        connect(guiApp, &QGuiApplication::applicationStateChanged, this, [this](const Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive) {
+                refreshLocalPermissionState(m_connected);
+            }
+        });
+    }
 
     refreshLocalPermissionState(false, true);
     refreshState();
@@ -100,8 +109,6 @@ bool NotificationSyncController::dismissNotification(const QString& key)
 
 void NotificationSyncController::refreshState()
 {
-    refreshLocalPermissionState(m_connected);
-
     auto& module = ModulesManager::GetModuleReference<NotificationSyncModule>();
     const ModuleState state = module->GetModuleState();
 

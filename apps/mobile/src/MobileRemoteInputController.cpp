@@ -4,8 +4,11 @@
 #include <cmath>
 
 #include <QBuffer>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
 #include <QImageReader>
 #include <QStandardPaths>
 #include <Qt>
@@ -112,9 +115,22 @@ MobileRemoteInputController::MobileRemoteInputController(QObject* parent)
     ConnectionManager::AddEventListener(QPointer<QObject>(this));
 #endif
 
-    m_pollTimer.setInterval(350);
+    m_pollTimer.setInterval(500);
     connect(&m_pollTimer, &QTimer::timeout, this, &MobileRemoteInputController::refreshState);
     m_pollTimer.start();
+
+    if (auto* guiApp = qobject_cast<QGuiApplication*>(qApp)) {
+        connect(guiApp, &QGuiApplication::applicationStateChanged, this, [this](const Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive) {
+                if (!m_pollTimer.isActive()) {
+                    m_pollTimer.start();
+                }
+                refreshState();
+            } else {
+                m_pollTimer.stop();
+            }
+        });
+    }
 
     m_optimisticPlaybackTimer.setSingleShot(true);
     connect(&m_optimisticPlaybackTimer, &QTimer::timeout, this, &MobileRemoteInputController::onOptimisticPlaybackTimeout);
@@ -570,13 +586,17 @@ void MobileRemoteInputController::refreshState() {
     const double durationSeconds = snapshot.value(QStringLiteral("mediaDuration")).toDouble(0.0);
     const int volume = snapshot.value(QStringLiteral("mediaVolume")).toInt(0);
     const QString coverPath = snapshot.value(QStringLiteral("mediaCoverPath")).toString();
+    const qint64 coverRevision = static_cast<qint64>(snapshot.value(QStringLiteral("mediaCoverRevision")).toDouble(0.0));
 
     QString coverSource;
     if (!coverPath.isEmpty()) {
+        const qint64 rev = coverRevision > 0
+            ? coverRevision
+            : QFileInfo(coverPath).lastModified().toMSecsSinceEpoch();
         coverSource = QStringLiteral("%1?rev=%2")
             .arg(
                 QUrl::fromLocalFile(coverPath).toString(),
-                QString::number(QDateTime::currentMSecsSinceEpoch())
+                QString::number(rev)
             );
     }
 

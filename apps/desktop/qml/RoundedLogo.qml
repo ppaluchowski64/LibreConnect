@@ -6,8 +6,8 @@ Item {
 
     property url source: "libreconnect_logo_1024.png"
     property real cornerRadius: width * 0.22
-    property int sourcePixelWidth: Math.max(Math.round(width * 4), Math.round(width))
-    property int sourcePixelHeight: Math.max(Math.round(height * 4), Math.round(height))
+    property int sourcePixelWidth: Math.min(256, Math.max(96, Math.round(width * 2)))
+    property int sourcePixelHeight: Math.min(256, Math.max(96, Math.round(height * 2)))
 
     Image {
         id: logoSource
@@ -38,16 +38,5 @@ Item {
         visible: logoSource.status === Image.Ready
         maskEnabled: true
         maskSource: logoMask
-    }
-
-    Image {
-        anchors.fill: parent
-        source: root.source
-        sourceSize.width: root.sourcePixelWidth
-        sourceSize.height: root.sourcePixelHeight
-        fillMode: Image.PreserveAspectFit
-        smooth: true
-        mipmap: true
-        visible: logoSource.status !== Image.Ready
     }
 }

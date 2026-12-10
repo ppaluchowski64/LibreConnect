@@ -1,5 +1,7 @@
 #include "MobileClipboardSyncController.h"
 
+#include <QClipboard>
+#include <QGuiApplication>
 #include <QPointer>
 
 #include <ConnectionManager.h>
@@ -29,9 +31,32 @@ MobileClipboardSyncController::MobileClipboardSyncController(QObject* parent)
     m_lastSentLocalClipboard = QString::fromStdString(TextClipboard::Get());
 #endif
 
-    m_pollTimer.setInterval(400);
+    m_pollTimer.setInterval(500);
     connect(&m_pollTimer, &QTimer::timeout, this, &MobileClipboardSyncController::refreshState);
     m_pollTimer.start();
+
+    if (auto* guiApp = qobject_cast<QGuiApplication*>(qApp)) {
+        connect(guiApp, &QGuiApplication::applicationStateChanged, this, [this](const Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive) {
+                if (!m_pollTimer.isActive()) {
+                    m_pollTimer.start();
+                }
+                refreshState();
+#ifdef ANDROID_DEVICE
+                syncLocalClipboardIfChanged();
+#endif
+            } else {
+                m_pollTimer.stop();
+            }
+        });
+#ifdef ANDROID_DEVICE
+        if (QClipboard* clipboard = QGuiApplication::clipboard()) {
+            connect(clipboard, &QClipboard::dataChanged, this, [this]() {
+                syncLocalClipboardIfChanged();
+            });
+        }
+#endif
+    }
 
     refreshState();
 }
@@ -115,18 +140,6 @@ void MobileClipboardSyncController::refreshState()
                 m_lastAppliedRemoteClipboard = remoteClipboard;
                 m_lastSentLocalClipboard = remoteClipboard;
                 TextClipboard::Set(remoteClipboard.toStdString());
-            }
-
-            const QString localClipboard = QString::fromStdString(TextClipboard::Get());
-            if (!localClipboard.isEmpty() &&
-                localClipboard != m_lastAppliedRemoteClipboard &&
-                localClipboard != m_lastSentLocalClipboard) {
-                m_lastSentLocalClipboard = localClipboard;
-                BackendBridge::SendAction(
-                    BackendBridge::kActionSendLocalClipboard,
-                    BackendBridge::kExtraClipboardText,
-                    localClipboard
-                );
             }
         }
     }
@@ -221,6 +234,27 @@ void MobileClipboardSyncController::refreshState()
     setStatusMessage(m_requestedAutoSync
         ? tr("Clipboard auto sync is waiting for the connected desktop device.")
         : tr("Clipboard auto sync is disabled. Use Sync Clipboard to sync manually."));
+}
+
+void MobileClipboardSyncController::syncLocalClipboardIfChanged()
+{
+#ifdef ANDROID_DEVICE
+    if (!m_connected || !m_autoSyncEnabled) {
+        return;
+    }
+
+    const QString localClipboard = QString::fromStdString(TextClipboard::Get());
+    if (!localClipboard.isEmpty() &&
+        localClipboard != m_lastAppliedRemoteClipboard &&
+        localClipboard != m_lastSentLocalClipboard) {
+        m_lastSentLocalClipboard = localClipboard;
+        BackendBridge::SendAction(
+            BackendBridge::kActionSendLocalClipboard,
+            BackendBridge::kExtraClipboardText,
+            localClipboard
+        );
+    }
+#endif
 }
 
 void MobileClipboardSyncController::setBusy(const bool busy)

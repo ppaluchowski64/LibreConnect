@@ -100,6 +100,16 @@ public:
     void upsertByAddress(const Device& d) {
         for (int i = 0; i < m_items.size(); ++i) {
             if (m_items[i].ipAddress == d.ipAddress) {
+                const auto& existing = m_items[i];
+                if (existing.icon == d.icon &&
+                    existing.deviceId == d.deviceId &&
+                    existing.deviceName == d.deviceName &&
+                    existing.port == d.port &&
+                    existing.osName == d.osName &&
+                    existing.osVersion == d.osVersion &&
+                    existing.appVersion == d.appVersion) {
+                    return;
+                }
                 m_items[i] = d;
                 const QModelIndex idx = index(i);
                 emit dataChanged(idx, idx, {

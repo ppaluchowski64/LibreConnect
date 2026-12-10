@@ -132,6 +132,16 @@ void VirtualCameraController::refreshState()
     const auto& module = ModulesManager::GetModuleReference<NetworkCameraModule>();
     const ModuleState state = module->GetModuleState();
 
+    if (state == ModuleState::Disabled) {
+        if (!m_cameraDescriptions.isEmpty() && m_pollTimer.interval() != 3000) {
+            m_pollTimer.setInterval(3000);
+        } else if (m_cameraDescriptions.isEmpty() && m_pollTimer.interval() != 1000) {
+            m_pollTimer.setInterval(1000);
+        }
+    } else if (m_pollTimer.interval() != 1000) {
+        m_pollTimer.setInterval(1000);
+    }
+
     if (state == ModuleState::Enabled) {
         setEnabledState(true);
         setBusy(false);
@@ -244,8 +254,10 @@ void VirtualCameraController::rebuildFormatList()
         }
     }
 
-    m_formatList = newList;
-    emit formatListChanged();
+    if (m_formatList != newList) {
+        m_formatList = newList;
+        emit formatListChanged();
+    }
 
     const int newIndex = newList.isEmpty() ? -1 : 0;
     if (m_selectedFormatIndex < 0 || m_selectedFormatIndex >= newList.size()) {

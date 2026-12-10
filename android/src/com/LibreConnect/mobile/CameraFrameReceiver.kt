@@ -93,8 +93,8 @@ object CameraFrameReceiver {
                 val uniqueFormats = HashSet<String>()
                 val formats = JSONArray()
 
-                outputSizes.forEach { size ->
-                    if (size.width < 320 || size.height < 240) return@forEach
+                outputSizes.forEach sizeLoop@{ size ->
+                    if (size.width < 320 || size.height < 240) return@sizeLoop
 
                     val minFrameDurationNs = configMap.getOutputMinFrameDuration(MediaCodec::class.java, size)
                     val rawFps = if (minFrameDurationNs > 0L) {

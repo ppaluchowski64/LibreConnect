@@ -69,8 +69,7 @@ elseif (WIN32 OR (APPLE AND NOT IOS) OR (UNIX AND NOT APPLE))
 endif()
 
 if(ANDROID)
-    find_package(ffmpeg REQUIRED)
-    add_library(ffmpeg_headers ALIAS ffmpeg::ffmpeg)
+    # Android uses hardware MediaCodec directly; FFmpeg is not needed on Android.
 elseif (WIN32 OR (UNIX AND NOT APPLE))
     find_package(GTest     REQUIRED)
     find_package(benchmark REQUIRED)
@@ -162,6 +161,14 @@ endif ()
 
 if (ANDROID)
     target_compile_definitions(project_defaults PUBLIC ANDROID_DEVICE)
+    target_compile_options(project_defaults INTERFACE
+            $<$<CONFIG:Release>:-ffunction-sections>
+            $<$<CONFIG:Release>:-fdata-sections>
+    )
+    target_link_options(project_defaults INTERFACE
+            $<$<CONFIG:Release>:-Wl,--gc-sections>
+            $<$<CONFIG:Release>:-Wl,--strip-all>
+    )
 endif ()
 
 if(ANDROID OR IOS)
@@ -226,20 +233,30 @@ endif ()
 add_subdirectory("utilities/virtual-microphone")
 add_subdirectory("utilities/notifications-handler")
 
-BuildStaticLibrary(common-module modules/common Debug-Log Qt6::Core Qt6::Multimedia asio::asio p2p-network-component-pc permission-manager file-system)
+BuildStaticLibrary(common-module modules/common Debug-Log Qt6::Core asio::asio p2p-network-component-pc permission-manager file-system)
 
 if (ANDROID)
     target_link_libraries(common-module PUBLIC android-context)
+else ()
+    target_link_libraries(common-module PUBLIC Qt6::Multimedia)
 endif ()
 
 if (ANDROID OR IOS)
 
-    BuildApplicationModule(network-camera-module modules/network-camera/common modules/network-camera/mobile
-            common-module
-            srtp-stream
-            ffmpeg_headers
-            virtual-camera
-    )
+    if (ANDROID)
+        BuildApplicationModule(network-camera-module modules/network-camera/common modules/network-camera/mobile
+                common-module
+                srtp-stream
+                virtual-camera
+        )
+    else ()
+        BuildApplicationModule(network-camera-module modules/network-camera/common modules/network-camera/mobile
+                common-module
+                srtp-stream
+                ffmpeg_headers
+                virtual-camera
+        )
+    endif ()
 
     BuildApplicationModule(network-microphone-module modules/network-microphone/common modules/network-microphone/mobile
             common-module

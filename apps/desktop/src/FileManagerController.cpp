@@ -29,8 +29,9 @@
 #include <ModulesManager.h>
 
 namespace {
-constexpr FileIconDensity ENTRY_ICON_DENSITY = FileIconDensity::XXXHIGH;
+constexpr FileIconDensity ENTRY_ICON_DENSITY = FileIconDensity::HIGH;
 constexpr int MAX_ICON_REQUESTS_IN_FLIGHT = 2;
+constexpr size_t MAX_ICON_SOURCE_CACHE_ENTRIES = 1000;
 
 QString pathToQString(const std::filesystem::path& path)
 {
@@ -267,7 +268,7 @@ FileManagerController::FileManagerController(QObject* parent)
         : defaultDownloadDir;
     FileShareModule::SetIncomingPostDirectory(m_localDownloadDirectory.toStdString());
 
-    m_pollTimer.setInterval(250);
+    m_pollTimer.setInterval(750);
     connect(&m_pollTimer, &QTimer::timeout, this, &FileManagerController::refreshModuleState);
     m_pollTimer.start();
 
@@ -1011,6 +1012,9 @@ bool FileManagerController::event(QEvent* event)
         if (iconEvent->Success() && !iconEvent->GetIconPath().empty()) {
             const QString iconSource = QUrl::fromLocalFile(pathToQString(iconEvent->GetIconPath())).toString();
             m_entriesWithoutReportedIcon.erase(lookupPath);
+            if (m_iconSourceByPath.size() >= MAX_ICON_SOURCE_CACHE_ENTRIES) {
+                m_iconSourceByPath.clear();
+            }
             m_iconSourceByPath.insert_or_assign(lookupPath, iconSource);
             updateEntryIcon(entryPath, iconSource);
         } else {

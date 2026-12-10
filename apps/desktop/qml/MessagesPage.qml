@@ -420,6 +420,8 @@ Page {
                                                             anchors.fill: parent
                                                             anchors.margins: 4
                                                             source: attachmentDelegate.showImage ? modelData.fileUrl : ""
+                                                            sourceSize.width: 512
+                                                            sourceSize.height: 512
                                                             fillMode: Image.PreserveAspectFit
                                                             asynchronous: true
                                                             visible: attachmentDelegate.showImage && status !== Image.Error

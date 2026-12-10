@@ -2,7 +2,9 @@
 #define CAMERA_SPECIFICATION_H
 
 #include <vector>
+#ifndef ANDROID_DEVICE
 #include <QVideoFrameFormat>
+#endif
 
 #include <VCamTypes.h>
 #include <Packable.h>
@@ -15,9 +17,11 @@
 #define NO_DISCARD [[nodiscard]]
 #endif
 
+#ifndef ANDROID_DEVICE
 extern "C" {
 #include <libavcodec/avcodec.h>
 }
+#endif
 
 
 struct CameraFormat {
@@ -48,6 +52,7 @@ struct CameraSettings {
         : cameraName(cameraName), customCameraNameEnabled(customCameraNameEnabled), width(w), height(h), framerate(f), pixelFormat(pf), id(id) {}
 };
 
+#ifndef ANDROID_DEVICE
 AVPixelFormat GetFormat(QVideoFrameFormat::PixelFormat format);
 
 // ReSharper disable once CppPassValueParameterByConstReference
@@ -62,6 +67,7 @@ inline AVPixelFormat GetFormat(QVideoFrameFormat::PixelFormat format) {
         default: Debug::LogError("Unsupported pixel format"); return AV_PIX_FMT_NONE;
     }
 }
+#endif
 
 struct CameraSpecification {
     std::string description;

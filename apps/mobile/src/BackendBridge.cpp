@@ -1,11 +1,14 @@
 #include "BackendBridge.h"
 
 #ifdef ANDROID_DEVICE
+#include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QStandardPaths>
 #include <QJniObject>
 #include <QtCore/qcoreapplication_platform.h>
+#include <mutex>
 
 namespace BackendBridge
 {
@@ -24,10 +27,16 @@ QJniObject GetApplicationContext()
     );
     return applicationContext.isValid() ? applicationContext : context;
 }
-}
-
-QJsonObject ReadStateSnapshot()
+QString ResolveStatePath()
 {
+    static std::mutex s_pathMutex;
+    static QString s_cachedPath;
+
+    std::lock_guard<std::mutex> lock(s_pathMutex);
+    if (!s_cachedPath.isEmpty()) {
+        return s_cachedPath;
+    }
+
     QString storageRoot;
     const QJniObject context = GetApplicationContext();
     if (context.isValid()) {
@@ -47,7 +56,43 @@ QJsonObject ReadStateSnapshot()
         storageRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     }
 
-    const QString statePath = storageRoot + QStringLiteral("/backend_state.json");
+    if (!storageRoot.isEmpty()) {
+        s_cachedPath = storageRoot + QStringLiteral("/backend_state.json");
+    }
+    return s_cachedPath;
+}
+}
+
+QJsonObject ReadStateSnapshot()
+{
+    const QString statePath = ResolveStatePath();
+    if (statePath.isEmpty()) {
+        return {};
+    }
+
+    static std::mutex s_cacheMutex;
+    static qint64 s_cachedMtimeMs = -1;
+    static qint64 s_cachedSize = -1;
+    static QJsonObject s_cachedObject;
+
+    const QFileInfo info(statePath);
+    if (!info.exists()) {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        s_cachedMtimeMs = -1;
+        s_cachedSize = -1;
+        s_cachedObject = {};
+        return {};
+    }
+
+    const qint64 mtimeMs = info.lastModified().toMSecsSinceEpoch();
+    const qint64 fileSize = info.size();
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        if (mtimeMs == s_cachedMtimeMs && fileSize == s_cachedSize) {
+            return s_cachedObject;
+        }
+    }
+
     QFile file(statePath);
     if (!file.open(QIODevice::ReadOnly)) {
         return {};
@@ -58,7 +103,14 @@ QJsonObject ReadStateSnapshot()
         return {};
     }
 
-    return document.object();
+    const QJsonObject obj = document.object();
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        s_cachedMtimeMs = mtimeMs;
+        s_cachedSize = fileSize;
+        s_cachedObject = obj;
+    }
+    return obj;
 }
 
 static void BuildAndSendIntent(const char* action, std::function<void(QJniObject&)> configureExtras = {})

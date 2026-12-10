@@ -209,6 +209,9 @@ double g_mediaPositionSeconds = 0.0;
 double g_mediaDurationSeconds = 0.0;
 int g_mediaVolume = 0;
 std::string g_mediaCoverPath;
+uint64_t g_mediaCoverHash = 0;
+size_t g_mediaCoverSize = 0;
+uint64_t g_mediaCoverRevision = 0;
 
 std::mutex g_downloadPathMutex;
 std::string g_downloadPath;
@@ -388,6 +391,7 @@ void WriteBackendStateSnapshot(const bool connected, std::string peerId = {}, st
     double mediaDuration = 0.0;
     int mediaVolume = 0;
     std::string mediaCoverPath;
+    uint64_t mediaCoverRevision = 0;
     {
         std::lock_guard<std::mutex> lock(g_mediaMutex);
         mediaTitle = g_mediaTitle;
@@ -399,6 +403,7 @@ void WriteBackendStateSnapshot(const bool connected, std::string peerId = {}, st
         mediaDuration = g_mediaDurationSeconds;
         mediaVolume = g_mediaVolume;
         mediaCoverPath = g_mediaCoverPath;
+        mediaCoverRevision = g_mediaCoverRevision;
     }
 
     std::string downloadPath;
@@ -439,6 +444,7 @@ void WriteBackendStateSnapshot(const bool connected, std::string peerId = {}, st
          << "\"mediaDuration\":" << mediaDuration << ","
          << "\"mediaVolume\":" << mediaVolume << ","
          << "\"mediaCoverPath\":" << JsonEscapeString(mediaCoverPath) << ","
+         << "\"mediaCoverRevision\":" << mediaCoverRevision << ","
          << "\"downloadPath\":" << JsonEscapeString(downloadPath) << ","
          << "\"downloadPathStatus\":" << JsonEscapeString(downloadPathStatus) << ","
          << "\"lastRemoteClipboard\":" << JsonEscapeString(lastRemoteClipboard) << ","
@@ -565,21 +571,35 @@ void PublishBackendEvent(const QEvent& event)
 
             const auto& coverBytes = mediaEvent.GetCoverBytes();
             if (!coverBytes.empty()) {
-                std::string storageRoot;
-                {
-                    std::lock_guard<std::mutex> storeLock(g_storageConfigMutex);
-                    storageRoot = g_storageRoot;
+                uint64_t hash = 14695981039346656037ULL;
+                for (const uint8_t b : coverBytes) {
+                    hash ^= static_cast<uint64_t>(b);
+                    hash *= 1099511628211ULL;
                 }
-                if (!storageRoot.empty()) {
-                    g_mediaCoverPath = storageRoot + "/libreconnect_remote_cover.jpg";
-                    std::ofstream coverFile(g_mediaCoverPath, std::ios::binary | std::ios::trunc);
-                    if (coverFile) {
-                        coverFile.write(reinterpret_cast<const char*>(coverBytes.data()), coverBytes.size());
-                        coverFile.close();
+
+                if (hash != g_mediaCoverHash || coverBytes.size() != g_mediaCoverSize || g_mediaCoverPath.empty()) {
+                    std::string storageRoot;
+                    {
+                        std::lock_guard<std::mutex> storeLock(g_storageConfigMutex);
+                        storageRoot = g_storageRoot;
+                    }
+                    if (!storageRoot.empty()) {
+                        g_mediaCoverPath = storageRoot + "/libreconnect_remote_cover.jpg";
+                        std::ofstream coverFile(g_mediaCoverPath, std::ios::binary | std::ios::trunc);
+                        if (coverFile) {
+                            coverFile.write(reinterpret_cast<const char*>(coverBytes.data()), coverBytes.size());
+                            coverFile.close();
+                            g_mediaCoverHash = hash;
+                            g_mediaCoverSize = coverBytes.size();
+                            ++g_mediaCoverRevision;
+                        }
                     }
                 }
-            } else {
+            } else if (!g_mediaCoverPath.empty()) {
                 g_mediaCoverPath.clear();
+                g_mediaCoverHash = 0;
+                g_mediaCoverSize = 0;
+                ++g_mediaCoverRevision;
             }
         }
         WriteBackendStateSnapshot(ConnectionManager::GetConnectionState() == ConnectionState::CONNECTED,

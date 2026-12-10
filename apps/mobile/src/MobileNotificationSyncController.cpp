@@ -1,5 +1,6 @@
 #include "MobileNotificationSyncController.h"
 
+#include <QGuiApplication>
 #include <QPointer>
 
 #include <ConnectionManager.h>
@@ -26,9 +27,22 @@ MobileNotificationSyncController::MobileNotificationSyncController(QObject* pare
     ConnectionManager::AddEventListener(QPointer<QObject>(this));
 #endif
 
-    m_pollTimer.setInterval(400);
+    m_pollTimer.setInterval(500);
     connect(&m_pollTimer, &QTimer::timeout, this, &MobileNotificationSyncController::refreshState);
     m_pollTimer.start();
+
+    if (auto* guiApp = qobject_cast<QGuiApplication*>(qApp)) {
+        connect(guiApp, &QGuiApplication::applicationStateChanged, this, [this](const Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive) {
+                if (!m_pollTimer.isActive()) {
+                    m_pollTimer.start();
+                }
+                refreshState();
+            } else {
+                m_pollTimer.stop();
+            }
+        });
+    }
 
     refreshState();
 }

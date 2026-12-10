@@ -7,8 +7,10 @@ BuildQTExecutable(network-camera-module-utilities-test
         network-camera-module
         virtual-camera
         Qt6::Quick
-        Qt6::Multimedia
 )
 
 LinkVirtualCameraLibs(network-camera-module-utilities-test)
-LinkFFMPEGLibs(network-camera-module-utilities-test)
+if (NOT ANDROID)
+    target_link_libraries(network-camera-module-utilities-test PRIVATE Qt6::Multimedia)
+    LinkFFMPEGLibs(network-camera-module-utilities-test)
+endif()

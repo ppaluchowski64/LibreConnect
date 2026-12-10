@@ -1,5 +1,4 @@
 #include <CameraSpecification.h>
-#include <QVideoFrameFormat>
 #include <fmt/color.h>
 
 void CameraFormat::Serialize(std::vector<uint8_t>& buffer, size_t& offset) const {

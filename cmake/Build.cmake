@@ -321,8 +321,13 @@ function(DeployQT Target)
                 VERBATIM
         )
 
+        set(MACDEPLOY_ARGS)
+        if (Target STREQUAL "appLibreConnect_desktop")
+            list(APPEND MACDEPLOY_ARGS "-qmldir=${CMAKE_SOURCE_DIR}/apps/desktop/qml" "-dmg")
+        endif()
+
         add_custom_command(TARGET ${Target} POST_BUILD
-                COMMAND "$ENV{QT_DIR_DESKTOP}/bin/macdeployqt6" "$<TARGET_BUNDLE_DIR:${Target}>" -qmldir=$ENV{QT_DIR_DESKTOP}/qml -dmg
+                COMMAND "$ENV{QT_DIR_DESKTOP}/bin/macdeployqt6" "$<TARGET_BUNDLE_DIR:${Target}>" ${MACDEPLOY_ARGS}
                 COMMENT "Running macdeployqt on ${Target}..."
                 VERBATIM
         )

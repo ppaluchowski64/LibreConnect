@@ -63,6 +63,7 @@ class MainService : Service() {
     private val storageConfigured = AtomicBoolean(false)
     private val cameraRequested = AtomicBoolean(false)
     private val microphoneRequested = AtomicBoolean(false)
+    private val cameraStreamingActive = AtomicBoolean(false)
     private var notificationManager: NotificationManager? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -424,6 +425,7 @@ class MainService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
         updateModuleNotifications()
+        updateStreamingPowerLocks()
     }
 
     private fun updateModuleNotifications() {
@@ -549,8 +551,7 @@ class MainService : Service() {
 
         configureNativeStorageIfNeeded()
         acquireMulticastLock()
-        acquireWifiLock()
-        acquireCpuWakeLock()
+        updateStreamingPowerLocks()
         nativeStartBackend()
     }
 
@@ -613,14 +614,30 @@ class MainService : Service() {
         multicastLock = null
     }
 
+    private fun updateStreamingPowerLocks() {
+        val streamingActive = cameraRequested.get() || microphoneRequested.get() || cameraStreamingActive.get()
+        if (streamingActive) {
+            acquireWifiLock()
+            acquireCpuWakeLock()
+        } else {
+            releaseWifiLock()
+            releaseCpuWakeLock()
+        }
+    }
+
     private fun acquireWifiLock() {
         if (wifiLock?.isHeld == true) {
             return
         }
 
         val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-        @Suppress("DEPRECATION")
-        val lock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LibreConnect:MainServiceWifi")
+        val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        val lock = wifiManager.createWifiLock(lockMode, "LibreConnect:MainServiceWifi")
         lock.setReferenceCounted(false)
         lock.acquire()
         wifiLock = lock
@@ -731,7 +748,7 @@ class MainService : Service() {
         const val EXTRA_NOTIFICATION_KEY = "com.LibreConnect.mobile.EXTRA_NOTIFICATION_KEY"
         const val EXTRA_NOTIFICATION_OPTION = "com.LibreConnect.mobile.EXTRA_NOTIFICATION_OPTION"
 
-        private const val CPU_WAKE_LOCK_TIMEOUT_MS = 24L * 60L * 60L * 1000L
+        private const val CPU_WAKE_LOCK_TIMEOUT_MS = 2L * 60L * 60L * 1000L
 
         @Volatile
         private var nativeLoaded = false
@@ -829,7 +846,7 @@ class MainService : Service() {
             requestedFps: Int = 30,
             requestedBitrate: Int = 2_000_000
         ): Boolean {
-            return CameraFrameReceiver.start(
+            val started = CameraFrameReceiver.start(
                 context = context,
                 requestedCameraId = requestedCameraId,
                 requestedWidth = requestedWidth,
@@ -845,12 +862,21 @@ class MainService : Service() {
                     ptsUs = ptsUs
                 )
             }
+            activeService?.let { service ->
+                service.cameraStreamingActive.set(started)
+                service.updateStreamingPowerLocks()
+            }
+            return started
         }
 
         @Suppress("unused")
         @JvmStatic
         fun stopCameraFrameReceiver() {
             CameraFrameReceiver.stop()
+            activeService?.let { service ->
+                service.cameraStreamingActive.set(false)
+                service.updateStreamingPowerLocks()
+            }
         }
 
         @Suppress("unused")

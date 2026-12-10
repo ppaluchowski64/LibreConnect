@@ -290,8 +290,8 @@ int main(int argc, char *argv[])
 
         const Debug::Settings settings{
             .rootPath = appDataPath.toStdString(),
-            .maxFileSize = 2 * 1024 * 1024 * 1024ULL,
-            .maxLogFilesAmount = 10,
+            .maxFileSize = 32 * 1024 * 1024ULL,
+            .maxLogFilesAmount = 5,
             .deleteLogsAfter = 60 * 60 * 24 * 7
         };
 
