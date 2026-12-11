@@ -40,7 +40,7 @@ jobs:
           curl -L --fail --retry 5 --retry-delay 5 "$URL" -o ffmpeg.zip
 
           mkdir -p FFmpegRaw
-          tar -xf ffmpeg.zip -C FFmpegRaw
+          /c/Windows/System32/tar.exe -xf ffmpeg.zip -C FFmpegRaw
 
           FFMPEG_SRC_DIR=$(find FFmpegRaw -maxdepth 1 -type d -name "ffmpeg-*")
 
