@@ -91,6 +91,8 @@ struct PushedFrame
 static std::mutex g_camerasMutex;
 static std::map<VCamHandle, std::shared_ptr<VCamInstance>> g_cameras;
 static std::map<VCamHandle, std::string> g_lastErrors;
+static std::once_flag g_mediaFoundationStartupOnce;
+static HRESULT g_mediaFoundationStartupResult = E_FAIL;
 
 struct SharedFrameHeader
 {
@@ -493,16 +495,13 @@ extern "C" {
             comInitialized = true;
         }
 
-        static bool mfInitialized = false;
-        if (!mfInitialized)
+        std::call_once(g_mediaFoundationStartupOnce, [] {
+            g_mediaFoundationStartupResult = MFStartup(MF_VERSION);
+        });
+        if (FAILED(g_mediaFoundationStartupResult))
         {
-            const HRESULT hr = MFStartup(MF_VERSION);
-            if (FAILED(hr))
-            {
-                SetError(hr, handle);
-                return VCAM_ERROR_INIT_FAILED;
-            }
-            mfInitialized = true;
+            SetError(g_mediaFoundationStartupResult, handle);
+            return VCAM_ERROR_INIT_FAILED;
         }
 
         try

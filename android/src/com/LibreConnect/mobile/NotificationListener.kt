@@ -52,6 +52,7 @@ class NotificationListener : NotificationListenerService() {
     private var lastMediaSentKey: String = ""
     private var lastMediaSentPositionMs: Long = Long.MIN_VALUE
     private var lastMediaSentAtMs: Long = 0L
+    private val mediaStateLock = Any()
     private val workerExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "NotificationListenerWorker").apply { isDaemon = true }
     }
@@ -318,14 +319,16 @@ class NotificationListener : NotificationListenerService() {
         val trackKey = "$title|$artist|$album|$durationMs|${bitmap?.generationId ?: 0}"
         val sentKey = "$trackKey|$isPlaying"
         val nowMs = android.os.SystemClock.elapsedRealtime()
-        if (sentKey == lastMediaSentKey &&
-            kotlin.math.abs(positionMs - lastMediaSentPositionMs) < 1500L &&
-            (nowMs - lastMediaSentAtMs) < 500L) {
-            return
+        synchronized(mediaStateLock) {
+            if (sentKey == lastMediaSentKey &&
+                kotlin.math.abs(positionMs - lastMediaSentPositionMs) < 1500L &&
+                (nowMs - lastMediaSentAtMs) < 500L) {
+                return
+            }
+            lastMediaSentKey = sentKey
+            lastMediaSentPositionMs = positionMs
+            lastMediaSentAtMs = nowMs
         }
-        lastMediaSentKey = sentKey
-        lastMediaSentPositionMs = positionMs
-        lastMediaSentAtMs = nowMs
 
         val coverData: ByteArray? = if (trackKey == lastMediaTrackKey) {
             lastMediaCoverBytes

@@ -706,7 +706,7 @@ void NetworkCameraModule::DecodeFramesLoop() {
 
 void NetworkCameraModule::RequestCamerasSpecificationRefresh() {
     if (ConnectionManager::GetConnectionState() != ConnectionState::CONNECTED ||
-        GetModuleState() != ModuleState::Disabled) {
+        (GetModuleState() != ModuleState::Disabled && GetModuleState() != ModuleState::Initializing)) {
         return;
     }
 
@@ -741,7 +741,8 @@ asio::awaitable<void> NetworkCameraModule::UpdateCamerasSpecificationList() {
             co_return;
         }
 
-        if (GetModuleState() == ModuleState::Disabled) {
+        const ModuleState state = GetModuleState();
+        if (state == ModuleState::Disabled || state == ModuleState::Initializing) {
             const std::optional<PC_Package> response = co_await ConnectionManager::SendRequest(
                 PC_PackageType::NETWORK_CAMERA_MODULE_REQUEST_CAMERAS_SPECIFICATION_LIST
             );
