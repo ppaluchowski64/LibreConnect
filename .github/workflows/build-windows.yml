@@ -61,7 +61,7 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-            $vsNinja = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter ninja.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DirectoryName
+            $vsNinja = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter ninja.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DirectoryName
             if ($vsNinja) {
               "$vsNinja" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
               $env:PATH = "$vsNinja;$env:PATH"
