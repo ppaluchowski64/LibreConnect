@@ -481,16 +481,22 @@ extern "C" {
             return VCAM_ERROR_INIT_FAILED;
         }
 
+        thread_local bool comInitialized = false;
+        if (!comInitialized)
+        {
+            const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (FAILED(comHr) && comHr != RPC_E_CHANGED_MODE)
+            {
+                SetError(comHr, handle);
+                return VCAM_ERROR_INIT_FAILED;
+            }
+            comInitialized = true;
+        }
+
         static bool mfInitialized = false;
         if (!mfInitialized)
         {
-            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-            if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
-            {
-                SetError(hr, handle);
-                return VCAM_ERROR_INIT_FAILED;
-            }
-            hr = MFStartup(MF_VERSION);
+            const HRESULT hr = MFStartup(MF_VERSION);
             if (FAILED(hr))
             {
                 SetError(hr, handle);

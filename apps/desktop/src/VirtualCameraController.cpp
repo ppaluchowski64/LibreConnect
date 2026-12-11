@@ -122,6 +122,9 @@ void VirtualCameraController::refreshAvailableCameras()
 
     auto& module = ModulesManager::GetModuleReference<NetworkCameraModule>();
     m_cameraSpecifications = module->GetCamerasSpecification();
+    if (m_cameraSpecifications.empty() && ConnectionManager::GetConnectionState() == ConnectionState::CONNECTED) {
+        module->RequestCamerasSpecificationRefresh();
+    }
 
     rebuildCameraDescriptions();
     refreshState();

@@ -5,7 +5,7 @@
 #include <endpointvolume.h>
 
 int SystemVolumeController::GetVolume() {
-    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     IMMDeviceEnumerator* enumerator = nullptr;
     IMMDevice* defaultDevice = nullptr;
@@ -36,7 +36,7 @@ void SystemVolumeController::SetVolume(int percentage) {
 
     float newVolume = static_cast<float>(percentage) / 100.0f;
 
-    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     IMMDeviceEnumerator* enumerator = nullptr;
     IMMDevice* defaultDevice = nullptr;

@@ -27,7 +27,8 @@ public:
         m_state->flag.store(true, std::memory_order_seq_cst);
         if (m_state->waiting.load(std::memory_order_seq_cst)) {
             std::shared_ptr<State> state = m_state;
-            asio::post(state->strand, [state = std::move(state)]() {
+            auto strand = state->strand;
+            asio::post(strand, [state = std::move(state)]() {
                 state->timer.cancel();
             });
         }

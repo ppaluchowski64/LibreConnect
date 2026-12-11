@@ -47,7 +47,7 @@ protected:
 
 private:
     void clearPermissionState();
-    void requestPermissionSyncSnapshot();
+    void requestPermissionSyncSnapshot(bool extendedFollowup = false);
     void setPermissionState(PermissionType permissionType, bool granted);
     QString permissionName(PermissionType permissionType) const;
     void notify(const QString& title, const QString& message) const;

@@ -49,6 +49,9 @@ class NotificationListener : NotificationListenerService() {
     private var currentMediaController: MediaController? = null
     private var lastMediaTrackKey: String = ""
     private var lastMediaCoverBytes: ByteArray? = null
+    private var lastMediaSentKey: String = ""
+    private var lastMediaSentPositionMs: Long = Long.MIN_VALUE
+    private var lastMediaSentAtMs: Long = 0L
     private val workerExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "NotificationListenerWorker").apply { isDaemon = true }
     }
@@ -198,10 +201,23 @@ class NotificationListener : NotificationListenerService() {
         }
     }
 
+    private fun notifyPermissionSnapshotChanged() {
+        val serviceContext = MainService.getActiveContext() ?: return
+        try {
+            val intent = Intent(serviceContext, MainService::class.java).apply {
+                action = MainService.ACTION_SYNC_PERMISSION_SNAPSHOT
+            }
+            serviceContext.startService(intent)
+        } catch (t: Throwable) {
+            Log.w(tag, "Failed to notify MainService of notification listener state change", t)
+        }
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.i(tag, "Notification listener connected.")
         startMediaSessionTracking()
+        notifyPermissionSnapshotChanged()
 
         if (!ensureNativeLoaded(this)) {
             return
@@ -218,6 +234,7 @@ class NotificationListener : NotificationListenerService() {
         trackedNotificationKeys.clear()
         initialSyncCompleted = false
         stopMediaSessionTracking()
+        notifyPermissionSnapshotChanged()
     }
 
     private val mediaSessionListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -299,6 +316,17 @@ class NotificationListener : NotificationListenerService() {
             ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
 
         val trackKey = "$title|$artist|$album|$durationMs|${bitmap?.generationId ?: 0}"
+        val sentKey = "$trackKey|$isPlaying"
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (sentKey == lastMediaSentKey &&
+            kotlin.math.abs(positionMs - lastMediaSentPositionMs) < 1500L &&
+            (nowMs - lastMediaSentAtMs) < 500L) {
+            return
+        }
+        lastMediaSentKey = sentKey
+        lastMediaSentPositionMs = positionMs
+        lastMediaSentAtMs = nowMs
+
         val coverData: ByteArray? = if (trackKey == lastMediaTrackKey) {
             lastMediaCoverBytes
         } else {

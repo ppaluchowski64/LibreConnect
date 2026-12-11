@@ -61,7 +61,7 @@ void PermissionStateController::requestPermission(const int permissionType)
     ModulesManager::Initialize();
     m_requestedPermissions.insert(permissionType);
     ConnectionManager::Send(PC_PackageType::PERMISSION_REQUEST, type);
-    requestPermissionSyncSnapshot();
+    requestPermissionSyncSnapshot(true);
 }
 
 void PermissionStateController::requestDesktopNotificationPermission()
@@ -152,14 +152,16 @@ void PermissionStateController::clearPermissionState()
     }
 }
 
-void PermissionStateController::requestPermissionSyncSnapshot()
+void PermissionStateController::requestPermissionSyncSnapshot(const bool extendedFollowup)
 {
     if (!m_connected) {
         return;
     }
 
     const int generation = ++m_syncRequestGeneration;
-    constexpr std::array delaysMs{0, 1500};
+    const QList<int> delaysMs = extendedFollowup
+        ? QList<int>{0, 1500, 5000, 12000}
+        : QList<int>{0, 1500};
     for (const int delayMs : delaysMs) {
         QTimer::singleShot(delayMs, this, [this, generation] {
             if (generation != m_syncRequestGeneration || !m_connected) {

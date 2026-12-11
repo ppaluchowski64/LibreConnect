@@ -15,6 +15,7 @@
 #include <QMenu>
 #include <QAction>
 #include <QIcon>
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <boost/uuid/nil_generator.hpp>
@@ -24,7 +25,10 @@
 #include <DaemonCommon.h>
 #include <DebugLog.h>
 #include <Events.h>
+#include <ModulesManager.h>
+#include <Scanner.h>
 #include <SystemInfo.h>
+#include <ThreadPool.h>
 #include "DeviceDiscovery.h"
 #include "DeviceModel.h"
 #include "DeviceConnectionController.h"
@@ -311,11 +315,11 @@ int main(int argc, char *argv[])
 
     LanguageController languageController(QStringLiteral("libreconnect_desktop_"));
     ThemeController themeController;
-    QQmlApplicationEngine engine;
-    engine.rootContext()->setContextProperty(QStringLiteral("Language"), &languageController);
-    engine.rootContext()->setContextProperty(QStringLiteral("Theme"), &themeController);
-    engine.rootContext()->setContextProperty(QStringLiteral("VirtualCameraAvailable"), SystemInfo::IsVirtualCameraSupported());
-    engine.rootContext()->setContextProperty(QStringLiteral("VirtualCameraUnavailableReason"), SystemInfo::VirtualCameraUnavailableReason());
+    auto engine = std::make_unique<QQmlApplicationEngine>();
+    engine->rootContext()->setContextProperty(QStringLiteral("Language"), &languageController);
+    engine->rootContext()->setContextProperty(QStringLiteral("Theme"), &themeController);
+    engine->rootContext()->setContextProperty(QStringLiteral("VirtualCameraAvailable"), SystemInfo::IsVirtualCameraSupported());
+    engine->rootContext()->setContextProperty(QStringLiteral("VirtualCameraUnavailableReason"), SystemInfo::VirtualCameraUnavailableReason());
 
     qmlRegisterType<DeviceDiscovery>("LibreConnect.desktop", 1, 0, "DeviceDiscovery");
     qmlRegisterType<DeviceModel>("LibreConnect.desktop", 1, 0, "DeviceModel");
@@ -333,7 +337,7 @@ int main(int argc, char *argv[])
     qmlRegisterType<MediaNotificationController>("LibreConnect.desktop", 1, 0, "MediaNotificationController");
 
     const QUrl url = QUrl("qrc:/LibreConnect/desktop/MainWindow.qml");
-    AttachQmlCreationLogging(engine, app, url);
+    AttachQmlCreationLogging(*engine, app, url);
 
     const bool shouldBeHidden = parser.isSet(hiddenOption) || port != "-1" || address != "-1";
     const bool startupConnectionRequested = port != "-1" && address != "-1";
@@ -350,13 +354,13 @@ int main(int argc, char *argv[])
             ConnectionManager::StartAcceptingConnections();
         }
 
-        engine.setInitialProperties(initialProperties);
+        engine->setInitialProperties(initialProperties);
     }
 
-    engine.load(url);
+    engine->load(url);
 
-    if (!engine.rootObjects().isEmpty()) {
-        QObject* rootObject = engine.rootObjects().constFirst();
+    if (!engine->rootObjects().isEmpty()) {
+        QObject* rootObject = engine->rootObjects().constFirst();
         QQuickWindow* window = qobject_cast<QQuickWindow*>(rootObject);
 
         if (window) {
@@ -417,5 +421,17 @@ int main(int argc, char *argv[])
         }
     }
 
-    return app.exec();
+    const int exitCode = app.exec();
+
+    engine.reset();
+    LanDeviceScanner::EndScan();
+    ConnectionManager::StopAcceptingConnections();
+    ConnectionManager::Disconnect();
+    ModulesManager::Shutdown();
+
+    const auto shutdownFence = ThreadPool::PostFuture([] {});
+    shutdownFence.wait_for(std::chrono::seconds(2));
+    ThreadPool::Stop();
+
+    return exitCode;
 }

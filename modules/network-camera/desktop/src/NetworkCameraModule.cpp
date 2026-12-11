@@ -704,10 +704,40 @@ void NetworkCameraModule::DecodeFramesLoop() {
     }
 }
 
+void NetworkCameraModule::RequestCamerasSpecificationRefresh() {
+    if (ConnectionManager::GetConnectionState() != ConnectionState::CONNECTED ||
+        GetModuleState() != ModuleState::Disabled) {
+        return;
+    }
+
+    constexpr uint64_t kMinSpecFetchIntervalMs = 2000;
+    const uint64_t nowMs = GetMonotonicTimeMs();
+    const uint64_t lastMs = m_lastSpecFetchMs.load(std::memory_order_relaxed);
+    if (lastMs != 0 && nowMs >= lastMs && (nowMs - lastMs) < kMinSpecFetchIntervalMs) {
+        return;
+    }
+
+    if (m_specFetchInFlight.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    m_lastSpecFetchMs.store(nowMs, std::memory_order_relaxed);
+    const std::shared_ptr<BaseModule> instance = shared_from_this();
+    asio::co_spawn(m_context, [instance, this]() -> asio::awaitable<void> {
+        co_await UpdateCamerasSpecificationList();
+    }, asio::detached);
+}
+
 asio::awaitable<void> NetworkCameraModule::UpdateCamerasSpecificationList() {
-    // Fetch once on connect (with at most 2 retries if empty) instead of polling Camera2 every 20s forever!
+    struct InFlightGuard {
+        std::atomic<bool>& flag;
+        ~InFlightGuard() { flag.store(false, std::memory_order_release); }
+    } guard{m_specFetchInFlight};
+
+    // Fetch on connect / permission grant (with at most 2 retries if empty) instead of polling Camera2 every 20s forever.
     for (int attempt = 0; attempt < 3; ++attempt) {
-        if (GetModuleState() == ModuleState::Uninitialized) {
+        if (GetModuleState() == ModuleState::Uninitialized ||
+            ConnectionManager::GetConnectionState() != ConnectionState::CONNECTED) {
             co_return;
         }
 
@@ -724,6 +754,10 @@ asio::awaitable<void> NetworkCameraModule::UpdateCamerasSpecificationList() {
                     co_return;
                 }
             }
+        }
+
+        if (attempt + 1 >= 3) {
+            break;
         }
 
         asio::steady_timer timer(m_context);
@@ -758,7 +792,7 @@ void NetworkCameraModule::DisableResponseCallbacks() {
 }
 
 void NetworkCameraModule::OnInitialize() {
-    asio::co_spawn(m_context, UpdateCamerasSpecificationList(), asio::detached);
+    RequestCamerasSpecificationRefresh();
 }
 
 asio::awaitable<void> NetworkCameraModule::OnEnable() {
@@ -911,6 +945,11 @@ asio::awaitable<void> NetworkCameraModule::OnShutdown() {
     }
     m_camera.Stop();
     CleanupDecoderAndBuffers();
+    {
+        std::scoped_lock lock(m_camerasSpecificationMutex);
+        m_camerasSpecification.clear();
+    }
+    m_lastSpecFetchMs.store(0, std::memory_order_relaxed);
     co_return;
 }
 

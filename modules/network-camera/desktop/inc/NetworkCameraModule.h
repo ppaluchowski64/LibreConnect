@@ -32,6 +32,7 @@ enum class StreamStartFailReason : uint8_t {
 class NetworkCameraModule final : public BaseModule {
 public:
     std::vector<CameraSpecification> GetCamerasSpecification() const;
+    void RequestCamerasSpecificationRefresh();
     void SetCameraSettings(CameraSettings settings);
     void FlipCamera();
     bool IsCameraFlipped() const;
@@ -49,6 +50,8 @@ private:
     std::vector<uint8_t> m_remoteKey;
     mutable std::mutex m_camerasSpecificationMutex;
     std::vector<CameraSpecification> m_camerasSpecification;
+    std::atomic<bool> m_specFetchInFlight{false};
+    std::atomic<uint64_t> m_lastSpecFetchMs{0};
     asio::awaitable<void> UpdateCamerasSpecificationList();
 
     VirtualCamera m_camera;

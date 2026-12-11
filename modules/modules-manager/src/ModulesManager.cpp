@@ -112,6 +112,11 @@ bool ModulesManager::event(QEvent* event) {
 
 #ifdef DESKTOP_DEVICE
         asio::co_spawn(ThreadPool::GetContext(), TransferChannelPool::Connect(), asio::detached);
+#ifndef MACOS_DEVICE
+        if (m_networkCameraModule) {
+            m_networkCameraModule->RequestCamerasSpecificationRefresh();
+        }
+#endif
 #elif defined(ANDROID_DEVICE)
         asio::co_spawn(ThreadPool::GetContext(), SendAndroidPermissionSnapshotRetries(), asio::detached);
 #endif
@@ -231,6 +236,11 @@ void ModulesManager::Initialize() {
 
     ConnectionManager::AddResponseHandler(PC_PackageType::PERMISSION_GRANTED, [](PC_Package&& package) {
         const PermissionType type = package->GetValue<PermissionType>();
+#if defined(DESKTOP_DEVICE) && !defined(MACOS_DEVICE)
+        if (type == PermissionType::Camera && s_instance != nullptr && s_instance->m_networkCameraModule) {
+            s_instance->m_networkCameraModule->RequestCamerasSpecificationRefresh();
+        }
+#endif
         const std::unique_ptr<QEvent> event = std::make_unique<ModuleRequestedPermissionGranted>(type);
         ConnectionManager::SendEvent(event);
     });

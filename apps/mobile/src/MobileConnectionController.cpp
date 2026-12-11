@@ -1268,6 +1268,15 @@ void MobileConnectionController::sendPermissionStatusToPeer(const PermissionType
 
 void MobileConnectionController::sendPermissionSnapshotToPeer()
 {
+#ifdef ANDROID_DEVICE
+    if (!m_connected) {
+        return;
+    }
+
+    BackendBridge::SendAction(BackendBridge::kActionSyncPermissionSnapshot);
+    return;
+#endif
+
     sendPermissionStatusToPeer(PermissionType::Camera, m_cameraPermissionGranted);
     sendPermissionStatusToPeer(PermissionType::Microphone, m_microphonePermissionGranted);
     sendPermissionStatusToPeer(PermissionType::Notifications, notificationsPermissionGranted());

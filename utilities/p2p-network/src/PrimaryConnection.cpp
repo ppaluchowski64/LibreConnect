@@ -14,7 +14,7 @@
 
 static constexpr int64_t HEARTBEAT_IDLE_INTERVAL_MS = 8000;
 static constexpr int64_t HEARTBEAT_CHECK_INTERVAL_MS = 5000;
-static constexpr int64_t HEARTBEAT_TIMEOUT_MS = 20000;
+static constexpr int64_t HEARTBEAT_TIMEOUT_MS = 30000;
 static constexpr size_t COALESCE_TLS_RECORD_MAX = 16384;
 
 class ConnectionManager;
@@ -547,9 +547,10 @@ asio::awaitable<void> PrimaryConnection::CoSendHeartbeat(const uint64_t generati
     try {
         asio::steady_timer timer(m_context.get_executor());
 
+        int64_t nextWaitMs = HEARTBEAT_IDLE_INTERVAL_MS;
         while (m_connectionState.load(std::memory_order_acquire) == ConnectionState::CONNECTED &&
                generation == m_connectionGeneration.load()) {
-            timer.expires_after(std::chrono::milliseconds(HEARTBEAT_IDLE_INTERVAL_MS));
+            timer.expires_after(std::chrono::milliseconds(nextWaitMs));
             co_await timer.async_wait(asio::use_awaitable);
 
             if (generation != m_connectionGeneration.load() ||
@@ -560,6 +561,9 @@ asio::awaitable<void> PrimaryConnection::CoSendHeartbeat(const uint64_t generati
             const int64_t idleMs = MonotonicNowMs() - m_lastSendMs.load(std::memory_order_relaxed);
             if (idleMs >= HEARTBEAT_IDLE_INTERVAL_MS - 500) {
                 Send(PC_PackageType::HEARTBEAT);
+                nextWaitMs = HEARTBEAT_IDLE_INTERVAL_MS;
+            } else {
+                nextWaitMs = std::max<int64_t>(500, HEARTBEAT_IDLE_INTERVAL_MS - idleMs);
             }
         }
 
