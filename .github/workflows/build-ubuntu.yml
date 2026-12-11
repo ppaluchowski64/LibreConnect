@@ -22,7 +22,7 @@ jobs:
             libavutil-dev libpostproc-dev libswresample-dev libswscale-dev
 
       - name: Install Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
@@ -39,14 +39,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2/
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-${{ hashFiles('conandata.yml', 'conanfile.py', 'configure_project.py') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-
 
       - name: Install Qt (includes Qt Quick / QML)
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
           setup-python: 'false'
+          cache: 'true'
           host: 'linux'
           target: 'desktop'
           arch: 'linux_gcc_64'
@@ -70,8 +72,17 @@ jobs:
       - name: Configure CMake
         run: cmake --preset conan-release
 
-      - name: Build CMake
-        run: cmake --build --preset conan-release
+      - name: Build Desktop App & Unit Tests
+        run: cmake --build --preset conan-release --target appLibreConnect_desktop Asio_Abstractions_Package_Test Concurrent_Structures_Test Daemon_AutoConnect_Test
+
+      - name: Run Unit Tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build/desktop/Release/build/Release"
+          LD_LIBRARY_PATH="$QT_ROOT_DIR/lib:${LD_LIBRARY_PATH:-}" "$BUILD_DIR/Asio_Abstractions_Package_Test" --gtest_brief=1
+          LD_LIBRARY_PATH="$QT_ROOT_DIR/lib:${LD_LIBRARY_PATH:-}" "$BUILD_DIR/Concurrent_Structures_Test" --gtest_brief=1
+          LD_LIBRARY_PATH="$QT_ROOT_DIR/lib:${LD_LIBRARY_PATH:-}" "$BUILD_DIR/Daemon_AutoConnect_Test" --gtest_brief=1
 
       - name: Create self-contained Qt bundle
         shell: bash
@@ -143,12 +154,6 @@ jobs:
         with:
           name: ${{ github.ref_name }}-build-application-Ubuntu-Latest
           path: deployed-application
-
-      - name: Upload build directory artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ github.ref_name }}-build-dir-Ubuntu-Latest
-          path: build
 
       - name: Create Ubuntu installer
         shell: bash

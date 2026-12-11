@@ -12,13 +12,10 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Update Homebrew
-        run: brew update
-
       - name: Install Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
 
       - name: Setup Conan
         uses: conan-io/setup-conan@v1
@@ -33,13 +30,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2/
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-${{ hashFiles('conandata.yml', 'conanfile.py', 'configure_project.py') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-
 
       - name: Install Qt (includes Qt Quick / QML)
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
+          cache: 'true'
           host: 'mac'
           target: 'desktop'
           arch: 'clang_64'
@@ -57,8 +56,17 @@ jobs:
       - name: Configure CMake
         run: cmake --preset conan-release
 
-      - name: Build CMake
-        run: cmake --build --preset conan-release
+      - name: Build Desktop App & Unit Tests
+        run: cmake --build --preset conan-release --target appLibreConnect_desktop Asio_Abstractions_Package_Test Concurrent_Structures_Test Daemon_AutoConnect_Test
+
+      - name: Run Unit Tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build/desktop/Release/build/Release"
+          "$BUILD_DIR/Asio_Abstractions_Package_Test" --gtest_brief=1
+          "$BUILD_DIR/Concurrent_Structures_Test" --gtest_brief=1
+          "$BUILD_DIR/Daemon_AutoConnect_Test" --gtest_brief=1
 
       - name: Read package version
         shell: bash
@@ -76,12 +84,6 @@ jobs:
         with:
           name: ${{ github.ref_name }}-build-application-macOS-Latest
           path: build/desktop/Release/build/Release/deploy/Release/appLibreConnect_desktop/*.dmg
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ github.ref_name }}-build-dir-macOS-Latest
-          path: build
 
       - name: Prepare macOS installer artifact
         shell: bash

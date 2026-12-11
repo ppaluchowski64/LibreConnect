@@ -15,35 +15,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Download Ubuntu build artifact
+      - name: Download Ubuntu deployed application artifact
         uses: actions/download-artifact@v4
         with:
-          name: ${{ inputs.arch == 'arm64' && format('{0}-build-dir-Ubuntu-ARM-Latest', github.ref_name) || format('{0}-build-dir-Ubuntu-Latest', github.ref_name) }}
-          path: artifacts/ubuntu
+          name: ${{ inputs.arch == 'arm64' && format('{0}-build-application-Ubuntu-ARM-Latest', github.ref_name) || format('{0}-build-application-Ubuntu-Latest', github.ref_name) }}
+          path: artifacts/ubuntu/appLibreConnect_desktop
 
       - name: Find deploy directory
         shell: bash
         run: |
           set -euo pipefail
-          DEPLOY_DIR=""
-          for candidate in \
-            artifacts/ubuntu/build/desktop/Release/build/Release/deploy/Release/appLibreConnect_desktop \
-            artifacts/ubuntu/desktop/Release/build/Release/deploy/Release/appLibreConnect_desktop
-          do
-            if [[ -d "$candidate" ]]; then
-              DEPLOY_DIR="$candidate"
-              break
-            fi
-          done
-          if [[ -z "$DEPLOY_DIR" ]]; then
-            DEPLOY_DIR="$(find artifacts/ubuntu -type d -name appLibreConnect_desktop | head -n1)"
-          fi
-          if [[ -z "$DEPLOY_DIR" ]]; then
+          DEPLOY_DIR="artifacts/ubuntu/appLibreConnect_desktop"
+          if [[ ! -d "$DEPLOY_DIR" ]]; then
             echo "Could not find appLibreConnect_desktop in Ubuntu build artifact." >&2
-            find artifacts/ubuntu -maxdepth 6 -type d | sort
             exit 1
           fi
           echo "DEPLOY_DIR=$(realpath "$DEPLOY_DIR")" >> "$GITHUB_ENV"

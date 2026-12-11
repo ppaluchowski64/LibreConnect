@@ -19,10 +19,15 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Upgrade Git to latest
-        run: choco upgrade git -y
+      - name: Cache FFmpeg Shared
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: FFmpeg
+          key: windows-ffmpeg-${{ inputs.arch }}-7.1.1-v1
 
       - name: Download FFmpeg Shared
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           if [ "${{ inputs.arch }}" = "arm64" ]; then
@@ -38,10 +43,13 @@ jobs:
 
           FFMPEG_SRC_DIR=$(find FFmpegRaw -maxdepth 1 -type d -name "ffmpeg-*")
 
-          mkdir FFmpeg
+          mkdir -p FFmpeg
           mv "$FFMPEG_SRC_DIR"/* FFmpeg/
+          rm -rf ffmpeg.zip FFmpegRaw
 
-          echo "FFMPEG_DIR=$GITHUB_WORKSPACE/FFmpeg" >> $GITHUB_ENV
+      - name: Set FFmpeg Env
+        shell: bash
+        run: echo "FFMPEG_DIR=$GITHUB_WORKSPACE/FFmpeg" >> $GITHUB_ENV
 
       - name: Setup MSVC Environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -49,7 +57,7 @@ jobs:
           arch: ${{ inputs.arch == 'arm64' && 'amd64_arm64' || 'x64' }}
 
       - name: Install Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
@@ -69,13 +77,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2/
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-${{ inputs.arch }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-${{ inputs.arch }}-${{ hashFiles('conandata.yml', 'conanfile.py', 'configure_project.py') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-${{ inputs.arch }}-
+            ${{ runner.os }}-${{ runner.arch }}-${{ env.CONAN_VERSION }}-
+
       - name: Install Qt (includes Qt Quick / QML)
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
           setup-python: 'false'
+          cache: 'true'
           host: 'windows'
           target: 'desktop'
           arch: ${{ inputs.arch == 'arm64' && 'win64_msvc2022_arm64_cross_compiled' || 'win64_msvc2022_64' }}
@@ -100,17 +112,27 @@ jobs:
         run: cmake --preset conan-release
 
       - name: Build CMake
-        run: cmake --build --preset conan-release
+        run: cmake --build --preset conan-release --target appLibreConnect_desktop
+
+      - name: Cache x64 Qt tools for ARM64 windeployqt
+        if: ${{ inputs.arch == 'arm64' }}
+        id: qt-x64-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt_x64
+          key: windows-qt-6.8.3-x64-host-tools
 
       - name: Deploy Qt dependencies for ARM64
         if: ${{ inputs.arch == 'arm64' }}
         shell: pwsh
         run: |
-          Write-Host "Installing aqtinstall..."
-          python -m pip install aqtinstall
+          if (-not (Test-Path "$env:RUNNER_TEMP\Qt_x64")) {
+            Write-Host "Installing aqtinstall..."
+            python -m pip install aqtinstall
 
-          Write-Host "Installing base x64 Qt to get windeployqt..."
-          python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 --outputdir "$env:RUNNER_TEMP\Qt_x64"
+            Write-Host "Installing base x64 Qt to get windeployqt..."
+            python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 --outputdir "$env:RUNNER_TEMP\Qt_x64"
+          }
 
           # Find windeployqt.exe from the x64 installation
           $windeployqt = Get-ChildItem -Path "$env:RUNNER_TEMP\Qt_x64" -Recurse -File -Filter windeployqt.exe | Select-Object -First 1 -ExpandProperty FullName
@@ -135,12 +157,10 @@ jobs:
           }
           Write-Host "Found ARM64 qtpaths: $qtpaths"
 
-          # Find QML dir inside the ARM64 Qt installation
-          $qmldir = Get-ChildItem -Path $qtRoot -Recurse -Directory -Filter qml | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $qmldir) {
-            throw "Could not find ARM64 QML directory"
+          $appQmlDir = Join-Path $env:GITHUB_WORKSPACE "apps\desktop\qml"
+          if (-not (Test-Path $appQmlDir)) {
+            throw "Could not find desktop QML directory: $appQmlDir"
           }
-          Write-Host "Found ARM64 QML directory: $qmldir"
 
           # Find the deployment directory
           $deployDir = Get-ChildItem -Path build -Recurse -Directory -Filter appLibreConnect_desktop | Select-Object -First 1 -ExpandProperty FullName
@@ -160,12 +180,12 @@ jobs:
             throw "LibreConnect-daemon.exe not found in deploy directory: $targetDaemon"
           }
 
-          # Run windeployqt using x64 windeployqt pointed to the ARM64 paths
+          # Run windeployqt using x64 windeployqt pointed to the app's QML dir and ARM64 qtpaths
           Write-Host "Running windeployqt for LibreConnect.exe..."
-          & $windeployqt --qmldir $qmldir --qtpaths $qtpaths $targetExe
+          & $windeployqt --qmldir $appQmlDir --qtpaths $qtpaths $targetExe
 
           Write-Host "Running windeployqt for LibreConnect-daemon.exe..."
-          & $windeployqt --qmldir $qmldir --qtpaths $qtpaths $targetDaemon
+          & $windeployqt --qtpaths $qtpaths $targetDaemon
 
           Write-Host "Qt dependencies deployed successfully for ARM64!"
 
@@ -184,11 +204,14 @@ jobs:
           name: ${{ github.ref_name }}-build-application-Windows-${{ inputs.arch }}
           path: build/desktop/Release/build/Release/deploy/Release/appLibreConnect_desktop
 
-      - name: Upload build directory artifacts
-        uses: actions/upload-artifact@v4
+      - name: Cache WiX CLI & Extensions
+        id: wix-cache
+        uses: actions/cache@v4
         with:
-          name: ${{ github.ref_name }}-build-dir-Windows-${{ inputs.arch }}
-          path: build
+          path: |
+            ~/.dotnet/tools
+            ~/.wix
+          key: windows-wix-6-v1
 
       - name: Install WiX CLI
         shell: powershell
@@ -198,11 +221,13 @@ jobs:
           $env:PATH = "$toolPath;$env:PATH"
           "$toolPath" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-          dotnet tool install --global wix --version 6.*
-          if ($LASTEXITCODE -ne 0) {
-            dotnet tool update --global wix --version 6.*
+          if (-not (Test-Path $wixExe)) {
+            dotnet tool install --global wix --version 6.*
             if ($LASTEXITCODE -ne 0) {
-              throw "Failed to install or update WiX .NET tool."
+              dotnet tool update --global wix --version 6.*
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to install or update WiX .NET tool."
+              }
             }
           }
 
@@ -219,14 +244,16 @@ jobs:
           "WIX_EXE=$wixExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WIX_VERSION=$wixVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-          & $wixExe extension add --global "WixToolset.UI.wixext/$wixVersion"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Failed to add WixToolset.UI.wixext/$wixVersion to the global WiX extension cache."
-          }
+          if ("${{ steps.wix-cache.outputs.cache-hit }}" -ne "true") {
+            & $wixExe extension add --global "WixToolset.UI.wixext/$wixVersion"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to add WixToolset.UI.wixext/$wixVersion to the global WiX extension cache."
+            }
 
-          & $wixExe extension add --global "WixToolset.Util.wixext/$wixVersion"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Failed to add WixToolset.Util.wixext/$wixVersion to the global WiX extension cache."
+            & $wixExe extension add --global "WixToolset.Util.wixext/$wixVersion"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to add WixToolset.Util.wixext/$wixVersion to the global WiX extension cache."
+            }
           }
 
           & $wixExe extension list --global

@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-android-armv8:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,12 +18,12 @@ jobs:
           submodules: recursive
 
       - name: Install Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
@@ -41,35 +41,55 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2/
-          key: Android-armv8-${{ env.CONAN_VERSION }}
-          restore-keys: Android-armv8-${{ env.CONAN_VERSION }}
+          key: Android-armv8-${{ env.CONAN_VERSION }}-${{ hashFiles('conandata.yml', 'conanfile.py', 'configure_project.py') }}
+          restore-keys: |
+            Android-armv8-${{ env.CONAN_VERSION }}-
+
+      - name: Cache Gradle Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: Android-gradle-${{ hashFiles('android/build.gradle', 'android/gradle.properties') }}
+          restore-keys: |
+            Android-gradle-
 
       - name: Install Qt (includes Qt Quick / QML)
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
           setup-python: 'false'
+          cache: 'true'
           host: 'all_os'
           target: 'android'
           arch: 'android_arm64_v8a'
-          modules: qtmultimedia
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: "platform-tools"
 
+      - name: Cache Android NDK & SDK Components
+        id: android-sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_ROOT }}/licenses
+            ${{ env.ANDROID_SDK_ROOT }}/platforms/android-34
+            ${{ env.ANDROID_SDK_ROOT }}/build-tools/35.0.0
+            ${{ env.ANDROID_SDK_ROOT }}/ndk/27.3.13750724
+          key: Android-sdk-34-bt35-ndk27.3.13750724-v2
+
       - name: Install NDK and SDK components
+        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
         run: |
           set +o pipefail
           yes 2>/dev/null | sdkmanager --licenses > /dev/null
           set -o pipefail
           sdkmanager --install \
             "platform-tools" \
-            "platforms;android-24" \
             "platforms;android-34" \
-            "build-tools;30.0.3" \
-            "build-tools;34.0.0" \
             "build-tools;35.0.0" \
             "ndk;27.3.13750724"
 
@@ -82,8 +102,8 @@ jobs:
           echo "ANDROID_SDK_DIR=$ANDROID_SDK_ROOT" >> .env
           echo "ANDROID_ARCH=armv8" >> .env
           echo "ANDROID_CLANG_VERSION=18" >> .env
-          echo "ANDROID_OS_API_LEVEL=24" >> .env
-          echo "BUILD_TESTS=true" >> .env
+          echo "ANDROID_OS_API_LEVEL=28" >> .env
+          echo "BUILD_TESTS=false" >> .env
 
       - name: Create Conan profile
         run: conan profile detect --force
@@ -115,12 +135,6 @@ jobs:
           path: build/android/build/Release/apps/mobile/android-build/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
-      - name: Upload build directory artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ github.ref_name }}-build-dir-Android-armv8
-          path: build
-
       - name: Sign Android APK
         shell: bash
         env:
@@ -142,7 +156,7 @@ jobs:
           fi
 
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          BUILD_TOOLS="${SDK_ROOT}/build-tools/34.0.0"
+          BUILD_TOOLS="${SDK_ROOT}/build-tools/35.0.0"
           if [[ ! -x "${BUILD_TOOLS}/apksigner" || ! -x "${BUILD_TOOLS}/zipalign" ]]; then
             echo "apksigner/zipalign not found in ${BUILD_TOOLS}" >&2
             exit 1
