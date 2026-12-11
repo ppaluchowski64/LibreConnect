@@ -12,6 +12,17 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Select Xcode (apple-clang 17) & Ensure Ninja
+        shell: bash
+        run: |
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app
+          elif [ -d /Applications/Xcode_16.3.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.3.app
+          fi
+          clang --version
+          command -v ninja >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja
+
       - name: Install Python
         uses: actions/setup-python@v5
         with:

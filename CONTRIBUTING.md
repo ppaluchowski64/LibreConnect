@@ -54,9 +54,10 @@ LibreConnect uses a specialized configuration script to manage its multi-platfor
 Before you begin, ensure you have the following installed:
 - **Python 3.x**
 - **CMake** (3.20 or newer)
+- **Ninja** (used as the default CMake generator)
 - **Conan** (2.x)
-- **Qt 6.8.x** (with required modules like Multimedia and Quick)
-- **Ninja** (recommended generator)
+- **pkg-config** (Linux desktop builds)
+- **Qt 6.8.x** (with Quick/QML; Qt Multimedia is only required for Desktop builds)
 - **Android NDK & SDK** (only if building for Android)
 
 ### Configuration

@@ -1,22 +1,17 @@
 requirements:
-  tools:
-    - "ninja/1.13.2"
-    - "cmake/4.3.0"
-    - "pkgconf/2.5.1"
   common:
     - "boost/1.90.0"
-    - "openssl/3.6.1"
+    - "openssl/3.6.5"
     - "asio/1.36.0"
     - "concurrentqueue/1.0.4"
     - "fmt/12.1.0"
     - "magic_enum/0.9.7"
     - "nlohmann_json/3.12.0"
-    - "libsrtp/2.6.0"
+    - "libsrtp/2.8.1"
     - "opus/1.5.2"
     - "xxhash/0.8.3"
-  desktop:
+  desktop_tests:
     - "gtest/1.17.0"
-    - "benchmark/1.9.4"
   windows:
     - "wil/1.0.250325.1"
   android: []

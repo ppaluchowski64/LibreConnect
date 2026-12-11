@@ -324,6 +324,12 @@ function(DeployQT Target)
         set(MACDEPLOY_ARGS)
         if (Target STREQUAL "appLibreConnect_desktop")
             list(APPEND MACDEPLOY_ARGS "-qmldir=${CMAKE_SOURCE_DIR}/apps/desktop/qml" "-dmg")
+            add_custom_command(TARGET ${Target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_BUNDLE_DIR:${Target}>/../$<TARGET_FILE_BASE_NAME:${Target}>.dmg"
+                    COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_BUNDLE_DIR:${Target}>/Contents/Frameworks/MediaRemoteAdapter.framework"
+                    COMMENT "Cleaning stale DMG and MediaRemoteAdapter bundle before macdeployqt..."
+                    VERBATIM
+            )
         endif()
 
         add_custom_command(TARGET ${Target} POST_BUILD

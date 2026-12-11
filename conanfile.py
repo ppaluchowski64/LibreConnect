@@ -6,57 +6,27 @@ class ConanApplication(ConanFile):
     settings = "os", "compiler", "build_type", "arch"
     generators = "CMakeToolchain", "CMakeDeps"
 
+    options = {
+        "with_tests": [True, False],
+    }
+
     default_options = {
+        "with_tests": True,
         "boost/*:header_only": True,
-        "boost/*:without_system": True,
-        "boost/*:without_exception": True,
-        "boost/*:without_cobalt": True,
-        "boost/*:without_context": True,
-        "boost/*:without_thread": True,
-        "boost/*:without_atomic": True,
-        "boost/*:without_chrono": True,
-        "boost/*:without_date_time": True,
-        "boost/*:without_container": True,
-        "boost/*:without_filesystem": True,
-        "boost/*:without_charconv": True,
-        "boost/*:without_contract": True,
-        "boost/*:without_coroutine": True,
-        "boost/*:without_endian": False,
-        "boost/*:without_fiber": True,
-        "boost/*:without_graph": True,
-        "boost/*:without_graph_parallel": True,
-        "boost/*:without_iostreams": True,
-        "boost/*:without_json": True,
-        "boost/*:without_locale": True,
-        "boost/*:without_log": True,
-        "boost/*:without_math": True,
-        "boost/*:without_mpi": True,
-        "boost/*:without_nowide": True,
-        "boost/*:without_process": True,
-        "boost/*:without_program_options": True,
-        "boost/*:without_random": True,
-        "boost/*:without_regex": True,
-        "boost/*:without_serialization": True,
-        "boost/*:without_stacktrace": True,
-        "boost/*:without_test": True,
-        "boost/*:without_timer": True,
-        "boost/*:without_type_erasure": True,
-        "boost/*:without_unit_test_framework": True,
-        "boost/*:without_url": True,
-        "boost/*:without_wave": True
     }
 
     def layout(self):
         cmake_layout(self)
 
+    def configure(self):
+        if self.settings.os == "Android" or (self.settings.os == "Linux" and self.settings.arch == "armv8"):
+            # ConanCenter does not publish Android or Linux armv8 binaries, so avoid
+            # compiling zlib (unused in TLS 1.3) and the xxhsum CLI binary from source.
+            self.options["openssl"].no_zlib = True
+            self.options["xxhash"].utility = False
+
     def generate(self):
         pass
-
-    def build_requirements(self):
-        data = self.conan_data.get("requirements", {})
-
-        for req in data.get("tools", []):
-            self.tool_requires(req)
 
     def requirements(self):
         data = self.conan_data.get("requirements", {})
@@ -64,9 +34,12 @@ class ConanApplication(ConanFile):
         for req in data.get("common", []):
             self.requires(req)
 
-        if self.settings.os != "Android" and self.settings.os != "iOS":
+        if self.settings.os not in ("Android", "iOS"):
             for req in data.get("desktop", []):
                 self.requires(req)
+            if self.options.with_tests:
+                for req in data.get("desktop_tests", []):
+                    self.requires(req)
 
         if self.settings.os == "Windows":
             for req in data.get("windows", []):

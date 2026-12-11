@@ -57,6 +57,19 @@ jobs:
         with:
           arch: ${{ inputs.arch == 'arm64' && 'amd64_arm64' || 'x64' }}
 
+      - name: Ensure CMake & Ninja on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $vsNinja = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter ninja.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DirectoryName
+            if ($vsNinja) {
+              "$vsNinja" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$vsNinja;$env:PATH"
+            }
+          }
+          cmake --version
+          ninja --version
+
       - name: Install Python
         uses: actions/setup-python@v5
         with:

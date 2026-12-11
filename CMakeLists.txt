@@ -71,14 +71,16 @@ endif()
 if(ANDROID)
     # Android uses hardware MediaCodec directly; FFmpeg is not needed on Android.
 elseif (WIN32 OR (UNIX AND NOT APPLE))
-    find_package(GTest     REQUIRED)
-    find_package(benchmark REQUIRED)
+    if (ENABLE_TESTS)
+        find_package(GTest REQUIRED)
+    endif ()
 
     add_library(ffmpeg_headers INTERFACE)
     target_include_directories(ffmpeg_headers INTERFACE ${CMAKE_SOURCE_DIR}/build/ffmpeg/include/)
 elseif (APPLE AND NOT IOS)
-    find_package(GTest     REQUIRED)
-    find_package(benchmark REQUIRED)
+    if (ENABLE_TESTS)
+        find_package(GTest REQUIRED)
+    endif ()
 
     add_library(ffmpeg_headers INTERFACE)
 endif()
@@ -93,7 +95,6 @@ find_package(nlohmann_json    REQUIRED)
 find_package(libsrtp          REQUIRED)
 find_package(Opus             REQUIRED)
 find_package(xxHash           REQUIRED)
-find_package(Boost            REQUIRED)
 
 if (APPLE AND NOT IOS)
     if (CMAKE_OSX_SYSROOT AND NOT EXISTS "${CMAKE_OSX_SYSROOT}/System/Library/Frameworks/AGL.framework" AND NOT TARGET WrapOpenGL::WrapOpenGL)
@@ -124,6 +125,7 @@ FetchContent_Declare(
         debug-log
         GIT_REPOSITORY https://github.com/ddj4747/Debug-Log.git
         GIT_TAG main
+        GIT_SHALLOW TRUE
 )
 
 FetchContent_MakeAvailable(debug-log)
@@ -133,6 +135,7 @@ if (APPLE AND NOT IOS)
             mediaremote-adapter
             GIT_REPOSITORY https://github.com/ungive/mediaremote-adapter.git
             GIT_TAG master
+            GIT_SHALLOW TRUE
     )
 
     FetchContent_MakeAvailable(mediaremote-adapter)

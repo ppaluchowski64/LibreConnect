@@ -1,7 +1,6 @@
 #include <TransferChannel.h>
 #include <fstream>
 #include <Packable.h>
-#include <fmt/os.h>
 #include <ConnectionManager.h>
 #include <ThreadPool.h>
 #include <algorithm>

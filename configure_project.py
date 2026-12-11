@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import sys
 import subprocess
@@ -207,21 +208,73 @@ platform = sys.platform
 
 if platform == "win32":
     cppstd = "20"
-    extra_flags = ""
+    gtest_cppstd = "17"
+    extra_conan_args = []
 elif platform.startswith("linux"):
     cppstd = "gnu20"
-    extra_flags = "-c tools.system.package_manager:mode=install -c tools.system.package_manager:sudo=True"
+    gtest_cppstd = "gnu17"
+    extra_conan_args = [
+        "-c", "tools.system.package_manager:mode=install",
+        "-c", "tools.system.package_manager:sudo=True",
+    ]
 elif platform == "darwin":
     cppstd = "20"
-    extra_flags = ""
+    gtest_cppstd = "gnu17"
+    extra_conan_args = []
 else:
     cppstd = "20"
-    extra_flags = ""
+    gtest_cppstd = "17"
+    extra_conan_args = []
 
-common_generator_flags = "-g CMakeToolchain -g CMakeDeps"
-common_build_missing = "--build=missing"
+build_tests = os.environ.get("BUILD_TESTS", "true").strip().lower() in ["1", "true", "yes", "on"]
+
+
+def _detect_tool_version(cmd: list[str]) -> str | None:
+    if not shutil.which(cmd[0]):
+        return None
+    try:
+        output = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    match = re.search(r"(\d+\.\d+(?:\.\d+)?)", output)
+    if not match:
+        return None
+    version = match.group(1)
+    if version.count(".") == 1:
+        version += ".0"
+    return version
+
+
+def _detect_platform_tool_requires() -> list[str]:
+    entries = []
+    cmake_ver = _detect_tool_version(["cmake", "--version"])
+    if cmake_ver:
+        entries.append(f"cmake/{cmake_ver}")
+    ninja_ver = _detect_tool_version(["ninja", "--version"])
+    if ninja_ver:
+        entries.append(f"ninja/{ninja_ver}")
+    pkgconf_ver = _detect_tool_version(["pkgconf", "--version"]) or _detect_tool_version(["pkg-config", "--version"])
+    if pkgconf_ver:
+        entries.append(f"pkgconf/{pkgconf_ver}")
+    return entries
+
+
+def _write_build_profile() -> str:
+    platform_tools = _detect_platform_tool_requires()
+    lines = ["include(default)"]
+    if platform_tools:
+        lines.append("[platform_tool_requires]")
+        lines.extend(platform_tools)
+    with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".profile") as tmp_profile:
+        tmp_profile.write("\n".join(lines) + "\n")
+        return tmp_profile.name
+
 
 def install_linux_dependencies():
+    if os.environ.get("CI", "").strip().lower() == "true":
+        print("CI environment detected; skipping duplicate apt-get install.")
+        return
+
     if not shutil.which("apt-get"):
         print("WARNING: 'apt-get' not found. Skipping system dependency installation.")
         return
@@ -238,6 +291,10 @@ def install_linux_dependencies():
 
         packages = [
             "build-essential",
+            "cmake",
+            "ninja-build",
+            "pkg-config",
+            "git",
             "libgl1-mesa-dev",
             "libxkbcommon-x11-0",
             "libdbus-1-dev",
@@ -251,32 +308,24 @@ def install_linux_dependencies():
             "libxcb-xinerama0",
             "libxcb-xkb1",
             "libxkbcommon-dev",
-            "libmysqlclient-dev",
-            "unixodbc-dev",
-            "libpq-dev",
-            "pkg-config",
-            "git",
-            "yasm",
-            "nasm",
             "libdrm-dev",
             "libva-dev",
-            "libvdpau-dev",
-            "libx264-dev",
-            "libx265-dev",
-            "libnuma-dev",
-            "libvpx-dev",
-            "libfdk-aac-dev",
-            "libmp3lame-dev",
-            "libopus-dev",
+            "libx11-dev",
             "libxcb1-dev",
             "libxcb-shm0-dev",
             "libxcb-xfixes0-dev",
             "libwayland-dev",
             "wayland-protocols",
-            "ocl-icd-opencl-dev",
-            "opencl-headers",
-            "libx11-dev",
-            "libpipewire-0.3-dev"
+            "libpipewire-0.3-dev",
+            "libasound2-dev",
+            "libavcodec-dev",
+            "libavdevice-dev",
+            "libavfilter-dev",
+            "libavformat-dev",
+            "libavutil-dev",
+            "libpostproc-dev",
+            "libswresample-dev",
+            "libswscale-dev",
         ]
 
         cmd = ["sudo", "apt-get", "install", "-y"] + packages
@@ -290,36 +339,47 @@ def install_linux_dependencies():
 
 
 def run_conan_install(build_type: str, output_folder: Path):
-    cmd_parts = [
-        "conan",
-        "install",
-        ".",
-        f"--output-folder={output_folder}",
-        "-c", "tools.cmake.cmaketoolchain:generator=Ninja",
-        common_build_missing,
-        common_generator_flags,
-        f"-s compiler.cppstd={cppstd}",
-        f"-s build_type={build_type}"
-    ]
+    build_profile_path = _write_build_profile()
+    try:
+        cmd_args = [
+            "conan",
+            "install",
+            ".",
+            f"--output-folder={output_folder}",
+            "-pr:h", build_profile_path,
+            "-pr:b", build_profile_path,
+            "-c", "tools.cmake.cmaketoolchain:generator=Ninja",
+            "--build=missing",
+            "-g", "CMakeToolchain",
+            "-g", "CMakeDeps",
+            "-s", f"compiler.cppstd={cppstd}",
+            "-s", f"build_type={build_type}",
+            "-o", f"&:with_tests={build_tests}",
+        ]
 
-    target_arch = os.environ.get("TARGET_ARCH")
-    if target_arch:
-        cmd_parts.append(f"-s arch={target_arch}")
+        if build_tests:
+            # ConanCenter publishes gtest/1.17.0 for C++17 (ABI-compatible with C++20).
+            cmd_args.extend(["-s", f"gtest/*:compiler.cppstd={gtest_cppstd}"])
 
-    if platform == "win32":
-        cmd_parts.append("-s compiler.runtime=dynamic")
+        target_arch = os.environ.get("TARGET_ARCH")
+        if target_arch:
+            cmd_args.extend(["-s", f"arch={target_arch}"])
 
-    if extra_flags:
-        cmd_parts.append(extra_flags)
+        if platform == "win32":
+            cmd_args.extend(["-s", "compiler.runtime=dynamic"])
 
-    cmd = " ".join(cmd_parts)
-    print(f"Running: {cmd}")
-    print("Python sees cmake:", shutil.which("cmake"))
+        cmd_args.extend(extra_conan_args)
 
-    result = subprocess.run(cmd, shell=True, env=os.environ)
-    if result.returncode != 0:
-        print(f"conan install failed for build_type={build_type} (exit {result.returncode})")
-        sys.exit(result.returncode)
+        print(f"Running: {' '.join(cmd_args)}")
+        print("Python sees cmake:", shutil.which("cmake"))
+
+        result = subprocess.run(cmd_args, env=os.environ)
+        if result.returncode != 0:
+            print(f"conan install failed for build_type={build_type} (exit {result.returncode})")
+            sys.exit(result.returncode)
+    finally:
+        if os.path.exists(build_profile_path):
+            os.remove(build_profile_path)
 
 def run_conan_install_android(build_type: str, output_folder: Path):
     arch_type = os.environ.get("ANDROID_ARCH")
@@ -338,11 +398,6 @@ def run_conan_install_android(build_type: str, output_folder: Path):
 
     exe_ext = ".exe" if sys.platform == "win32" else ""
     bin_dir = toolchain_base / host_tag / "bin"
-
-    addr2line_path = bin_dir / f"llvm-addr2line{exe_ext}"
-    if not addr2line_path.exists():
-        addr2line_path = bin_dir / f"addr2line{exe_ext}"
-    addr2line = str(addr2line_path).replace("\\", "/")
 
     ndk_arch_prefix = ""
     if arch_type == "armv8":
@@ -363,18 +418,24 @@ def run_conan_install_android(build_type: str, output_folder: Path):
     nm_tool = str(bin_dir / f"llvm-nm{exe_ext}").replace("\\", "/")
     ranlib_tool = str(bin_dir / f"llvm-ranlib{exe_ext}").replace("\\", "/")
 
-    profile_content = f"""
-        include(default)
-        [buildenv]
-        STRIP={strip_tool}
-        AR={ar_tool}
-        NM={nm_tool}
-        RANLIB={ranlib_tool}
-    """
+    platform_tools = _detect_platform_tool_requires()
+    platform_tools_section = ""
+    if platform_tools:
+        platform_tools_section = "\n[platform_tool_requires]\n" + "\n".join(platform_tools) + "\n"
+
+    profile_content = f"""include(default)
+[buildenv]
+STRIP={strip_tool}
+AR={ar_tool}
+NM={nm_tool}
+RANLIB={ranlib_tool}
+{platform_tools_section}"""
 
     with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix=".jinja") as tmp_profile:
         tmp_profile.write(profile_content)
         tmp_profile_path = tmp_profile.name
+
+    build_profile_path = _write_build_profile()
 
     try:
         cmd_args = [
@@ -382,7 +443,7 @@ def run_conan_install_android(build_type: str, output_folder: Path):
             "--build=missing",
             f"--output-folder={output_folder}",
             "-pr:h", tmp_profile_path,
-            "-pr:b", "default",
+            "-pr:b", build_profile_path,
 
             "-g", "CMakeToolchain",
             "-g", "CMakeDeps",
@@ -394,9 +455,8 @@ def run_conan_install_android(build_type: str, output_folder: Path):
             "-s:h", "compiler=clang",
             "-s:h", f"compiler.version={clang_version}",
             "-s:h", "compiler.libcxx=c++_shared",
-            "-s:h", f"compiler.cppstd=20",
+            "-s:h", "compiler.cppstd=20",
 
-            "-o", "boost/*:with_stacktrace_backtrace=False",
             "-o", "*:fPIC=True",
             "-c", "tools.build:cflags=['-fPIC']",
             "-c", "tools.build:cxxflags=['-fPIC']",
@@ -404,8 +464,6 @@ def run_conan_install_android(build_type: str, output_folder: Path):
             "-c", "tools.cmake.cmaketoolchain:generator=Ninja",
             "-c", f"tools.build:compiler_executables={{'c': '{c_compiler}', 'cpp': '{cpp_compiler}'}}",
             "-c", f"tools.android:ndk_path={ndk}",
-            "-o", f"boost/*:addr2line_location={addr2line}",
-            "-o", "boost/*:without_stacktrace=True"
         ]
 
         env = os.environ.copy()
@@ -421,10 +479,12 @@ def run_conan_install_android(build_type: str, output_folder: Path):
     finally:
         if os.path.exists(tmp_profile_path):
             os.remove(tmp_profile_path)
+        if os.path.exists(build_profile_path):
+            os.remove(build_profile_path)
 
 disable_debug = os.environ.get("DISABLE_DEBUG", "").strip().lower() in ["1", "true", "yes", "on"]
 
-if platform.startswith("linux"):
+if platform.startswith("linux") and build_for in ("Desktop", "All"):
     install_linux_dependencies()
     tools_dir = Path("~/.local/bin").expanduser()
     tools_dir.mkdir(parents=True, exist_ok=True)
@@ -552,7 +612,18 @@ def prepare_desktop_deps():
             print("Error: Could not locate FFmpeg installation (Checked FFMPEG_DIR and PATH).")
             sys.exit(1)
     elif sys.platform.startswith("linux"):
-        if os.environ.get("LIBRECONNECT_USE_SYSTEM_FFMPEG") == "1":
+        use_system_ffmpeg = (
+            os.environ.get("LIBRECONNECT_USE_SYSTEM_FFMPEG") == "1"
+            or (
+                shutil.which("pkg-config") is not None
+                and subprocess.run(
+                    ["pkg-config", "--exists", "libavcodec"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode == 0
+            )
+        )
+        if use_system_ffmpeg:
             include_dir = Path(subprocess.check_output(
                 ["pkg-config", "--variable=includedir", "libavcodec"], text=True).strip())
             lib_dir = Path(subprocess.check_output(
@@ -591,7 +662,10 @@ def run_android():
         run_conan_install_android("Debug", build_dir)
     run_conan_install_android("Release", build_dir)
 
-shutil.rmtree("build", ignore_errors=True)
+if os.environ.get("CLEAN_BUILD", "").strip().lower() in ["1", "true", "yes", "on"]:
+    shutil.rmtree("build", ignore_errors=True)
+if os.path.exists("CMakeUserPresets.json"):
+    os.remove("CMakeUserPresets.json")
 
 if build_for == "Desktop":
     run_desktop()
